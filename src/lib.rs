@@ -10,6 +10,7 @@ pub mod io;
 pub mod mesh;
 pub mod mesher;
 pub mod nondim;
+pub mod parallel;
 pub mod physics;
 pub mod post;
 pub mod presets;

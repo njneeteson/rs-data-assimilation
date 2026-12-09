@@ -22,7 +22,7 @@ use crate::geometry::Vec2;
 use crate::mesh::FvMesh;
 use crate::solver::boundary::{ScalarBc, VectorBc, apply_face_conditions, scalar_face_conditions, vector_face_conditions};
 use crate::solver::discretization::LeastSquaresGradient;
-use crate::solver::linear::{SolveStats, SolverControls};
+use crate::solver::linear::{Amg, SolveStats, SolverControls};
 use crate::solver::state::FlowState;
 use crate::solver::turbulence::wall::WallInfo;
 use crate::solver::turbulence::{EquationStats, TurbulenceInputs, TurbulenceModel};
@@ -60,6 +60,10 @@ pub struct SolverContext<'a> {
     pub nu: f64,
     /// No patch fixes the pressure: pin its level in one cell.
     pub pin_pressure: bool,
+    /// The pressure multigrid hierarchy, kept for the whole run: the
+    /// aggregation is built once, the coefficients are refreshed every
+    /// outer iteration.
+    pub multigrid: std::sync::Mutex<Option<Amg>>,
 }
 
 /// What happened during one time step (for logs and residual files).
@@ -140,7 +144,9 @@ fn outer_iteration(
     let momentum_stats = if s.momentum_predictor { predict_velocity(ctx, state, &mut u_eq) } else { SolveStats::default() };
 
     let p_prev = state.p.cells.clone();
-    let mut multigrid = None;
+    // The pressure matrix is fixed during the outer iteration: refresh the
+    // multigrid coefficients for the first corrector only.
+    let mut multigrid_current = false;
     let mut pressure_stats = SolveStats::default();
     let mut iterations = 0;
     let n_correctors = s.correctors.max(1);
@@ -155,7 +161,7 @@ fn outer_iteration(
             relaxation: if is_final { 1.0 } else { s.relax_pressure },
             controls,
         };
-        let stats = pressure::correct(ctx, state, &u_eq, time, &p_prev, &opts, &mut multigrid);
+        let stats = pressure::correct(ctx, state, &u_eq, time, &p_prev, &opts, &mut multigrid_current);
         iterations += stats.iterations;
         if corr == 0 {
             pressure_stats = stats;

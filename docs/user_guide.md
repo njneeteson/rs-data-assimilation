@@ -252,6 +252,12 @@ warns if they do not match, and `rsda run` refuses to start. The `[body]`, `[dom
 
 The formats are in [file formats](file_formats.md).
 
+## Threads
+
+`rsda run` uses every core by default; `--threads N` (or `-j N`) limits it, for example to leave
+cores free for other work. The results are identical for any thread count. On small meshes
+(a few thousand cells) extra threads gain little.
+
 ## Restarting and extending a run
 
 `rsda run --resume` continues from the last result file. It restores `U`, `p` and the turbulence

@@ -10,7 +10,9 @@
 //! * [`geometry`] — render triangles, cell→point averaging, point location
 //! * [`view`] — what a view shows (colour field, contours, ...) and its UI
 //! * [`render`] — painting a view
-//! * [`colormap`], [`contour`], [`camera`], [`plot`] — building blocks
+//! * [`units`] — SI or non-dimensional display, reference values
+//! * [`colormap`], [`contour`], [`camera`], [`plot`], [`rulers`] — building
+//!   blocks
 //! * [`app`] — layout, playback, synchronised cameras, probe
 
 pub mod app;
@@ -22,6 +24,8 @@ pub mod export;
 pub use crate::mesh::lookup as geometry;
 pub mod plot;
 pub mod render;
+pub mod rulers;
+pub mod units;
 pub mod view;
 
 use crate::egui;

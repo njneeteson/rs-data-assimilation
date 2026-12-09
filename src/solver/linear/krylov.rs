@@ -29,23 +29,16 @@ pub struct SolveStats {
     pub iterations: usize,
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn sum_abs(a: &[f64]) -> f64 {
-    a.iter().map(|x| x.abs()).sum()
-}
+use crate::parallel::{self, dot, sum_abs};
 
 /// The normalisation factor for residuals.
 fn norm_factor(a: &LduMatrix, addr: LduAddressing, x: &[f64], b: &[f64], ax: &[f64]) -> f64 {
-    let x_ref = x.iter().sum::<f64>() / x.len().max(1) as f64;
+    let x_ref = parallel::sum(x.len(), |c| x[c]) / x.len().max(1) as f64;
     let row_sums = a.row_sums(addr);
-    let mut s = 0.0;
-    for c in 0..x.len() {
+    let s = parallel::sum(x.len(), |c| {
         let a_xref = row_sums[c] * x_ref;
-        s += (ax[c] - a_xref).abs() + (b[c] - a_xref).abs();
-    }
+        (ax[c] - a_xref).abs() + (b[c] - a_xref).abs()
+    });
     s + 1e-20
 }
 
@@ -53,9 +46,7 @@ fn norm_factor(a: &LduMatrix, addr: LduAddressing, x: &[f64], b: &[f64], ax: &[f
 fn residual(a: &LduMatrix, addr: LduAddressing, x: &[f64], b: &[f64], r: &mut [f64]) -> Vec<f64> {
     let mut ax = vec![0.0; x.len()];
     a.multiply(addr, x, &mut ax);
-    for c in 0..x.len() {
-        r[c] = b[c] - ax[c];
-    }
+    parallel::fill(r, |c| b[c] - ax[c]);
     ax
 }
 
@@ -100,9 +91,7 @@ pub fn pcg_with(
             p.copy_from_slice(&z);
         } else {
             let beta = rho / rho_old;
-            for c in 0..n {
-                p[c] = z[c] + beta * p[c];
-            }
+            parallel::update(&mut p, |c, pc| *pc = z[c] + beta * *pc);
         }
         a.multiply(addr, &p, &mut q);
         let pq = dot(&p, &q);
@@ -110,10 +99,10 @@ pub fn pcg_with(
             break;
         }
         let alpha = rho / pq;
-        for c in 0..n {
-            x[c] += alpha * p[c];
-            r[c] -= alpha * q[c];
-        }
+        parallel::update2(x, &mut r, |c, xc, rc| {
+            *xc += alpha * p[c];
+            *rc -= alpha * q[c];
+        });
         rho_old = rho;
         stats.iterations = it + 1;
         stats.final_residual = sum_abs(&r) / norm;
@@ -153,9 +142,7 @@ pub fn pbicgstab(a: &LduMatrix, addr: LduAddressing, x: &mut [f64], b: &[f64], c
             p.copy_from_slice(&r);
         } else {
             let beta = (rho / rho_old) * (alpha / omega);
-            for c in 0..n {
-                p[c] = r[c] + beta * (p[c] - omega * v[c]);
-            }
+            parallel::update(&mut p, |c, pc| *pc = r[c] + beta * (*pc - omega * v[c]));
         }
         precond.apply(a, addr, &p, &mut y);
         a.multiply(addr, &y, &mut v);
@@ -164,14 +151,10 @@ pub fn pbicgstab(a: &LduMatrix, addr: LduAddressing, x: &mut [f64], b: &[f64], c
             break;
         }
         alpha = rho / r0v;
-        for c in 0..n {
-            s[c] = r[c] - alpha * v[c];
-        }
+        parallel::fill(&mut s, |c| r[c] - alpha * v[c]);
         stats.iterations = it + 1;
         if converged(controls, sum_abs(&s) / norm, stats.initial_residual) {
-            for c in 0..n {
-                x[c] += alpha * y[c];
-            }
+            parallel::update(x, |c, xc| *xc += alpha * y[c]);
             stats.final_residual = sum_abs(&s) / norm;
             break;
         }
@@ -179,10 +162,10 @@ pub fn pbicgstab(a: &LduMatrix, addr: LduAddressing, x: &mut [f64], b: &[f64], c
         a.multiply(addr, &z, &mut t);
         let tt = dot(&t, &t);
         omega = if tt > 0.0 { dot(&t, &s) / tt } else { 0.0 };
-        for c in 0..n {
-            x[c] += alpha * y[c] + omega * z[c];
-            r[c] = s[c] - omega * t[c];
-        }
+        parallel::update2(x, &mut r, |c, xc, rc| {
+            *xc += alpha * y[c] + omega * z[c];
+            *rc = s[c] - omega * t[c];
+        });
         rho_old = rho;
         stats.final_residual = sum_abs(&r) / norm;
         if converged(controls, stats.final_residual, stats.initial_residual) || omega == 0.0 {
@@ -212,7 +195,8 @@ mod tests {
     fn pcg_and_bicgstab_solve_poisson() {
         let n = 50;
         let (a, lo, up, b) = poisson(n);
-        let addr = LduAddressing { lower: &lo, upper: &up, n_cells: n };
+        let cells = crate::mesh::CellFaceList::new(n, &lo, &up);
+        let addr = LduAddressing { lower: &lo, upper: &up, n_cells: n, cells: &cells };
         let controls = SolverControls { tolerance: 1e-12, relative_tolerance: 0.0, max_iterations: 500 };
         for solver in [pcg, pbicgstab] {
             let mut x = vec![0.0; n];
@@ -232,7 +216,8 @@ mod tests {
         // complete, so one preconditioner application solves the system.
         let n = 10;
         let (a, lo, up, b) = poisson(n);
-        let addr = LduAddressing { lower: &lo, upper: &up, n_cells: n };
+        let cells = crate::mesh::CellFaceList::new(n, &lo, &up);
+        let addr = LduAddressing { lower: &lo, upper: &up, n_cells: n, cells: &cells };
         let mut w = vec![0.0; n];
         Dilu::new(&a, addr).apply(&a, addr, &b, &mut w);
         let mut aw = vec![0.0; n];

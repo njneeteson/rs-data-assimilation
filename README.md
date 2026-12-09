@@ -16,6 +16,8 @@ flows (lid-driven cavity, backward-facing step). It is the base for a data-assim
 The viewer has 1, 2 or 4 synchronised views, playback and scrubbing, colour fields and colormaps,
 isocontours of any field, a probe, PNG export, and force and residual history plots above or
 below the views that follow playback (a marker on each curve at the shown time; click to seek).
+Values can be shown in SI or non-dimensional form (U/U, Cp, ω L/U, ...) with editable reference
+values, and coordinate rulers in metres or reference lengths can run along the view edges.
 
 Results are standard VTK files (`.vtu` and `.pvd`), so ParaView opens them as well.
 
@@ -190,6 +192,9 @@ reference velocity, turbulence BCs"]
 
 ### `rsda run`: the solver
 
+The solver uses every core (`--threads N` limits it), and its results do not depend on the number
+of threads (decision D-023).
+
 ```mermaid
 flowchart TD
     cfg[(case.toml)] --> sc["nondim::Scales (L, U, rho)"]
@@ -236,6 +241,7 @@ flowchart TD
     geom --> render["viewer/render.rs: colour mesh,\ncontours, mesh, arrows, colorbar"]
     ds --> render
     ui["viewer/app.rs: layout, playback,\nsynced cameras, probe"] --> render
+    units["viewer/units.rs: SI or non-dim,\nreference values; rulers.rs"] --> render
     render --> screen[window]
     render --> png["viewer/export.rs: PNG\n(save, export all frames, --screenshot)"]
 ```

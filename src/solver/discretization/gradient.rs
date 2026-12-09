@@ -54,38 +54,28 @@ impl LeastSquaresGradient {
 
     /// Gradient of every cell of `field` (uses its boundary values).
     pub fn gradient<T: FieldValue>(&self, mesh: &FvMesh, field: &Field<T>) -> Vec<T::Grad> {
-        let n = mesh.n_cells();
-        // Right-hand side sum_k w d dphi, per component.
-        let mut rhs = vec![[Vec2::ZERO; 2]; n];
         let n_internal = mesh.n_internal_faces();
-        for f in 0..mesh.n_faces() {
-            let p = mesh.owner[f];
-            let (d, other) = if f < n_internal {
-                (mesh.cell_centre[mesh.neighbour[f]] - mesh.cell_centre[p], field.cells[mesh.neighbour[f]])
-            } else {
-                (mesh.face_centre[f] - mesh.cell_centre[p], field.boundary[f - n_internal])
-            };
-            let wd = d / d.norm_sq();
-            let delta = other - field.cells[p];
-            for c in 0..T::N {
-                rhs[p][c] += wd * delta.component(c);
-                if f < n_internal {
-                    // From the neighbour's side: d -> -d, dphi -> -dphi.
-                    rhs[mesh.neighbour[f]][c] += wd * delta.component(c);
+        crate::parallel::collect(mesh.n_cells(), |cell| {
+            // Right-hand side sum_k w d dphi, per component. Every face is
+            // taken from its owner's side (d -> -d and dphi -> -dphi from
+            // the neighbour's side leave the product unchanged).
+            let mut rhs = [Vec2::ZERO; 2];
+            for &f in &mesh.cell_faces[cell] {
+                let p = mesh.owner[f];
+                let (d, other) = if f < n_internal {
+                    (mesh.cell_centre[mesh.neighbour[f]] - mesh.cell_centre[p], field.cells[mesh.neighbour[f]])
+                } else {
+                    (mesh.face_centre[f] - mesh.cell_centre[p], field.boundary[f - n_internal])
+                };
+                let wd = d / d.norm_sq();
+                let delta = other - field.cells[p];
+                for (c, r) in rhs.iter_mut().enumerate().take(T::N) {
+                    *r += wd * delta.component(c);
                 }
             }
-        }
-        (0..n)
-            .map(|cell| {
-                let [a, b, c] = self.g_inv[cell];
-                let comps: Vec<Vec2> = (0..T::N)
-                    .map(|k| {
-                        let r = rhs[cell][k];
-                        Vec2::new(a * r.x + b * r.y, b * r.x + c * r.y)
-                    })
-                    .collect();
-                T::grad_from_components(&comps)
-            })
-            .collect()
+            let [a, b, c] = self.g_inv[cell];
+            let comps: Vec<Vec2> = rhs[..T::N].iter().map(|r| Vec2::new(a * r.x + b * r.y, b * r.x + c * r.y)).collect();
+            T::grad_from_components(&comps)
+        })
     }
 }

@@ -3,12 +3,15 @@
 //!
 //! ```text
 //! +-------------------------------------------------------------+
-//! | top bar: layout, sync, reload, history plot: off/above/below   |
+//! | top bar: layout, sync, units SI/non-dim, rulers, history plot  |
 //! +-------------------------------------------------------------+
 //! | history plot here when "above"                               |
 //! +-----------+-------------------------------------------------+
-//! | per-view  |  view 1  |  view 2       (pan: drag, zoom: wheel, |
-//! | settings  |----------+----------      reset: double-click)    |
+//! | units and |  view 1  |  view 2       (pan: drag, zoom: wheel, |
+//! | reference |----------+----------      reset: double-click)    |
+//! | values;   |                                                   |
+//! | per-view  |                                                   |
+//! | settings  |                                                   |
 //! |           |  view 3  |  view 4                                |
 //! +-----------+-------------------------------------------------+
 //! | history plot (forces.csv / residuals.csv) when "below": one  |
@@ -22,8 +25,9 @@ use super::camera::Camera;
 use super::dataset::{Dataset, History};
 use super::export::Exporter;
 use super::plot::{self, PlotSettings};
-use super::render::{self, ViewCache, ViewInput, field_label, format_value};
-use crate::units::Length;
+use super::render::{self, ViewCache, ViewInput, format_value};
+use super::rulers;
+use super::units::{DisplayUnits, References, Rulers};
 use uom::si::length::meter;
 use uom::si::time::second;
 use super::view::{self, ViewSettings};
@@ -112,6 +116,12 @@ pub struct ViewerApp {
     history_source: HistorySource,
     history: Option<History>,
     plot: PlotSettings,
+    /// SI or non-dimensional values, reference values, rulers.
+    units: DisplayUnits,
+    /// The case's own reference values (for "reset").
+    case_refs: References,
+    /// Why the case's reference values could not be read, if so.
+    refs_problem: Option<String>,
     exporter: Exporter,
     /// Fit every camera to the whole domain on the next paint.
     fit_all: bool,
@@ -128,6 +138,10 @@ pub struct ViewerOptions {
     pub frame: Option<usize>,
     /// Number of views: 1, 2 or 4.
     pub views: Option<usize>,
+    /// Start with non-dimensional values.
+    pub non_dimensional: bool,
+    /// Start with coordinate rulers.
+    pub rulers: Option<Rulers>,
 }
 
 struct Script {
@@ -147,6 +161,11 @@ impl ViewerApp {
             _ => Layout::One,
         };
         let script = options.screenshot.map(|path| Script { path, frame: options.frame, settled: 0 });
+        let (case_refs, refs_problem) = match References::from_case(&case_dir) {
+            Ok(r) if r.is_valid() => (r, None),
+            Ok(_) => (References::fallback(data.geometry.length_scale.get::<meter>()), Some("invalid reference values".into())),
+            Err(e) => (References::fallback(data.geometry.length_scale.get::<meter>()), Some(format!("{e:#}"))),
+        };
         let mut app = Self {
             case_dir,
             data,
@@ -161,7 +180,14 @@ impl ViewerApp {
             history_placement: HistoryPlacement::Off,
             history_source: HistorySource::Forces,
             history: None,
-            plot: PlotSettings { selected: Vec::new(), log_y: false, full_range: false },
+            plot: PlotSettings { selected: Vec::new(), log_y: false, full_range: false, time_unit: None },
+            units: DisplayUnits {
+                non_dimensional: options.non_dimensional,
+                refs: case_refs,
+                rulers: options.rulers.unwrap_or(Rulers::Off),
+            },
+            case_refs,
+            refs_problem,
             exporter: Exporter::default(),
             fit_all: false,
             script,
@@ -319,6 +345,20 @@ impl ViewerApp {
                 self.fit_all = true;
             }
             ui.separator();
+            ui.label("values");
+            ui.selectable_value(&mut self.units.non_dimensional, false, "SI");
+            ui.selectable_value(&mut self.units.non_dimensional, true, "non-dim")
+                .on_hover_text("U/U, Cp, ω L/U, ... with the reference values in the side panel");
+            ui.label("rulers");
+            let before = self.units.rulers;
+            ui.selectable_value(&mut self.units.rulers, Rulers::Off, "off");
+            ui.selectable_value(&mut self.units.rulers, Rulers::Metres, "m");
+            ui.selectable_value(&mut self.units.rulers, Rulers::Normalised, "x/L");
+            if (before == Rulers::Off) != (self.units.rulers == Rulers::Off) {
+                // The rulers take room at the edges: refit.
+                self.cameras = vec![None; MAX_VIEWS];
+            }
+            ui.separator();
             ui.label("history plot");
             ui.selectable_value(&mut self.history_placement, HistoryPlacement::Off, "off");
             ui.selectable_value(&mut self.history_placement, HistoryPlacement::Above, "above");
@@ -345,12 +385,58 @@ impl ViewerApp {
 
     fn settings_panel(&mut self, ui: &mut Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::CollapsingHeader::new("Units and reference values").default_open(false).show(ui, |ui| {
+                self.units_ui(ui);
+            });
             for i in 0..self.layout.count().min(self.views.len()) {
                 egui::CollapsingHeader::new(format!("View {}", i + 1)).default_open(true).show(ui, |ui| {
-                    view::settings_ui(ui, i, &mut self.views[i], &self.fields);
+                    view::settings_ui(ui, i, &mut self.views[i], &self.fields, &self.units);
                 });
             }
         });
+    }
+
+    /// The reference values used for non-dimensional values and rulers:
+    /// from the case, editable here.
+    fn units_ui(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.units.non_dimensional, "non-dimensional values");
+        let r = &mut self.units.refs;
+        egui::Grid::new("refs").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            let row = |ui: &mut Ui, label: &str, hint: &str, value: &mut f64, positive: bool| {
+                ui.label(label).on_hover_text(hint);
+                let speed = (value.abs() * 0.005).max(1e-12);
+                let mut edit = egui::DragValue::new(value).speed(speed).custom_formatter(|v, _| significant(v));
+                if positive {
+                    edit = edit.range(1e-300..=f64::MAX);
+                }
+                ui.add(edit);
+                ui.end_row();
+            };
+            row(ui, "L [m]", "reference length", &mut r.length, true);
+            row(ui, "U [m/s]", "reference velocity", &mut r.velocity, true);
+            row(ui, "ρ [kg/m³]", "density", &mut r.density, true);
+            row(ui, "p_ref [Pa]", "pressure where Cp = 0", &mut r.pressure, false);
+            row(ui, "ν [m²/s]", "kinematic viscosity (ν_t is shown as ν_t/ν)", &mut r.viscosity, true);
+        });
+        ui.label(format!(
+            "½ρU² = {} Pa,  L/U = {} s,  Re = UL/ν = {}",
+            significant(r.dynamic_pressure()),
+            significant(r.time()),
+            significant(r.reynolds())
+        ));
+        ui.horizontal(|ui| {
+            if ui.add_enabled(self.units.refs != self.case_refs, egui::Button::new("reset to case values")).clicked() {
+                self.units.refs = self.case_refs;
+            }
+        });
+        match &self.refs_problem {
+            Some(problem) => {
+                ui.colored_label(egui::Color32::DARK_RED, format!("case.toml not read ({problem}); unit values used"));
+            }
+            None => {
+                ui.weak("from case.toml: [reference] length and velocity, [fluid] density and viscosity; p_ref = 0 (the solver's gauge level)");
+            }
+        }
     }
 
     fn transport_bar(&mut self, ui: &mut Ui) {
@@ -379,7 +465,7 @@ impl ViewerApp {
                 ui.add(egui::Slider::new(&mut self.playback.current, 0..=n - 1).show_value(false));
             }
             let time = self.data.entries.get(self.playback.current).map_or(0.0, |e| e.time.get::<second>());
-            ui.label(format!("t = {} s  ({}/{})", format_value(time), self.playback.current + 1, n));
+            ui.label(format!("{}  ({}/{})", self.units.time_label(time), self.playback.current + 1, n));
             let loaded = self.data.loaded_count();
             if loaded < n {
                 ui.label(format!("loading {loaded}/{n}"));
@@ -411,6 +497,7 @@ impl ViewerApp {
             }
         }
         let time = self.data.entries.get(self.playback.current).map_or(0.0, |e| e.time.get::<second>());
+        self.plot.time_unit = (self.units.non_dimensional && self.units.refs.is_valid()).then(|| self.units.refs.time());
         match &self.history {
             Some(h) => {
                 // Fill the (resizable) panel.
@@ -433,14 +520,20 @@ impl ViewerApp {
 
     fn probe_line(&self) -> String {
         let Some(p) = self.probe else { return String::new() };
-        let scale = self.data.geometry.length_scale;
-        let (x, y): (Length, Length) = (scale * p.x, scale * p.y);
-        let mut s = format!("x = {} m, y = {} m", format_value(x.get::<meter>()), format_value(y.get::<meter>()));
+        let metres = self.data.geometry.length_scale.get::<meter>();
+        let (x, y) = (p.x * metres, p.y * metres);
+        let units = &self.units;
+        let mut s = if units.non_dimensional && units.refs.is_valid() {
+            let l = units.refs.length;
+            format!("x/L = {}, y/L = {}", format_value(x / l), format_value(y / l))
+        } else {
+            format!("x = {} m, y = {} m", format_value(x), format_value(y))
+        };
         let frame = self.data.frame(self.playback.current);
         if let (Some(cell), Some(frame)) = (self.data.geometry.find_cell(p), frame) {
             for name in &self.fields {
                 if let Some(v) = frame.fields.get(name) {
-                    s.push_str(&format!("   {} = {}", field_label(name), format_value(v[cell])));
+                    s.push_str(&format!("   {} = {}", units.label(name), format_value(units.affine(name).to_shown(v[cell]))));
                 }
             }
         }
@@ -455,15 +548,16 @@ impl ViewerApp {
         let area = ui.available_rect_before_wrap();
         self.probe = None;
         let fit_all = std::mem::take(&mut self.fit_all);
+        let rulers = self.units.rulers != Rulers::Off;
         for (i, rect) in self.layout.rects(area).into_iter().enumerate().take(self.views.len()) {
             let cam_index = if self.sync_cameras { 0 } else { i };
             let geom = &self.data.geometry;
             if fit_all {
-                self.cameras[cam_index] = Some(fit_view(geom.bbox_min, geom.bbox_max, rect));
+                self.cameras[cam_index] = Some(fit_view(geom.bbox_min, geom.bbox_max, rect, rulers));
             }
             let camera = self.cameras[cam_index].get_or_insert_with(|| {
                 let (lo, hi) = geom.focus_box();
-                fit_view(lo, hi, rect)
+                fit_view(lo, hi, rect, rulers)
             });
             let response = ui.interact(rect, ui.scope_id().with(("view", i)), Sense::click_and_drag());
             if response.dragged() {
@@ -478,7 +572,7 @@ impl ViewerApp {
             }
             if response.double_clicked() {
                 let (lo, hi) = geom.focus_box();
-                *camera = fit_view(lo, hi, rect);
+                *camera = fit_view(lo, hi, rect, rulers);
             }
             let camera = *camera;
             let input = ViewInput {
@@ -487,6 +581,7 @@ impl ViewerApp {
                 frame_index: self.playback.current,
                 settings: &self.views[i],
                 camera: &camera,
+                units: &self.units,
             };
             render::paint(&ui.painter_at(rect), rect, &input, &mut self.caches[i]);
         }
@@ -520,14 +615,22 @@ impl eframe::App for ViewerApp {
 }
 
 /// The part of a view the domain is fitted into: the right edge is kept
-/// free for the colour bar.
-fn plot_area(rect: Rect) -> Rect {
+/// free for the colour bar, and the left and bottom edges for the rulers
+/// when they are shown.
+fn plot_area(rect: Rect, rulers: bool) -> Rect {
+    let rect = if rulers { rulers::inner(rect) } else { rect };
     Rect::from_min_max(rect.min, egui::pos2((rect.max.x - 90.0).max(rect.min.x + 50.0), rect.max.y))
 }
 
+/// Four significant digits, in scientific notation outside 1e-3..1e5.
+fn significant(v: f64) -> String {
+    let a = v.abs();
+    if a != 0.0 && !(1e-3..1e5).contains(&a) { format!("{v:.4e}") } else { format!("{v:.4}") }
+}
+
 /// Fit the domain into [`plot_area`] of a view.
-fn fit_view(min: Vec2, max: Vec2, rect: Rect) -> Camera {
-    let area = plot_area(rect);
+fn fit_view(min: Vec2, max: Vec2, rect: Rect, rulers: bool) -> Camera {
+    let area = plot_area(rect, rulers);
     let mut camera = Camera::fit(min, max, area);
     // Cameras map their centre to the view centre: shift so the domain is
     // centred in the plot area instead.

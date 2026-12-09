@@ -15,9 +15,14 @@ pub struct RunArgs {
     /// Print only a start and end summary.
     #[arg(long)]
     quiet: bool,
+    /// Worker threads (default: one per logical core). Results do not
+    /// depend on it.
+    #[arg(long, short = 'j')]
+    threads: Option<usize>,
 }
 
 pub fn execute(args: RunArgs) -> Result<()> {
+    rsda::parallel::configure(args.threads)?;
     run_case(&args.dir, RunOptions { resume: args.resume, quiet: args.quiet })?;
     Ok(())
 }

@@ -2,6 +2,7 @@
 
 ```sh
 rsda view <case> [--views 1|2|4] [--frame N] [--screenshot out.png]
+          [--non-dimensional] [--rulers off|m|l]
 ```
 
 The viewer reads `mesh/mesh.rsm`, `results/flow.pvd` and `results/flow_*.vtu`, and, for the
@@ -44,7 +45,7 @@ other tools in the same format display as well.
 |---|---|
 | Colour field | Any cell field in the files. Vector fields appear as `\|U\|`, `U_x`, `U_y`. Includes `p`, `vorticity`, `Q`, `lambda2`, `swirling_strength`, `ftle_backward`/`ftle_forward` (after `rsda post --ftle`), `k`, `omega`, `nut`. |
 | Colormap | viridis, plasma, inferno, magma, cividis, turbo, cool-warm, red-blue, grey, jet; with **reverse** |
-| Range | **this frame**, **robust (1–99 %)** (area-weighted percentiles; ignores a few extreme cells), **all frames**, or **manual** min/max |
+| Range | **this frame**, **robust (1–99 %)** (area-weighted percentiles; ignores a few extreme cells), **all frames**, or **manual** min/max, entered in the units shown (SI or non-dimensional) |
 | Symmetric about 0 | For signed fields (vorticity, Q, λ₂, velocity components) |
 | Smooth | Point-interpolated (Gouraud) colours instead of flat cells |
 | Isocontours | Any field, overlaid on the colour field. Number of levels, colour (black, white or by level), and range mode. |
@@ -57,7 +58,39 @@ Sensible defaults are chosen per field:
 * peaked fields (swirling strength, FTLE) use inferno with a robust range;
 * everything else uses viridis.
 
-The colorbar and the probe show each field's SI unit, for example `p [Pa]` or `vorticity [1/s]`.
+The colorbar and the probe show each field's SI unit, for example `p [Pa]` or `vorticity [1/s]`,
+or its non-dimensional group (next section).
+
+## Units, reference values and rulers
+
+**values: SI | non-dim** in the top bar switches every number on screen (colour bars, probe,
+manual ranges, time) between SI and non-dimensional values:
+
+| Quantity | Shown as |
+|---|---|
+| velocity (`\|U\|`, `U_x`, `U_y`) | `U / U_ref` |
+| pressure | `Cp = (p − p_ref) / (½ ρ U²)` |
+| 1/s (vorticity, ω, swirling strength, FTLE) | `ω L / U` |
+| 1/s² (Q, λ₂) | `Q (L / U)²` |
+| k | `k / U²` |
+| ν_t | `ν_t / ν` |
+| time | `t U / L` |
+
+The reference values come from `case.toml`: `[reference] length` (or the body's or block mesh's
+reference length), `[reference] velocity`, `[fluid] density` and viscosity, and `p_ref = 0`, the
+solver's gauge level. **Units and reference values** at the top of the side panel shows them, with
+the derived `½ρU²`, `L/U` and `Re = UL/ν`. Any of them can be edited there (for example `p_ref` to
+the free-stream pressure, or `U` to a lid or bulk speed), and **reset to case values** restores
+them. Edits last for the session; the case file is not changed.
+
+The mapping is order-preserving, so colours, contours and ranges are the same in both modes; only
+the numbers and labels change. Manual colour ranges are typed in the units shown and kept when
+switching modes (a manual Cp range of −1 to 1 shows as the equivalent Pa range in SI).
+
+**rulers: off | m | x/L** adds coordinate rulers along the bottom and left edge of every view,
+in metres or in reference lengths. Ticks follow a 1-2-5 spacing that adapts to the zoom. Rulers
+appear in saved PNGs. `--non-dimensional` and `--rulers m|l` start the viewer in those modes,
+for scripted screenshots too.
 
 ## Controls
 

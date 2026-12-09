@@ -113,12 +113,14 @@ The AMG (`linear/amg.rs`) builds its levels from the matrix alone:
 * pairwise aggregation along the strongest couplings, two passes per level (about 4:1);
 * Galerkin coarse operators `Pᵀ A P`;
 * two forward Gauss–Seidel sweeps before and two backward sweeps after each coarse correction
-  (a symmetric V-cycle, as CG requires);
+  (a symmetric V-cycle, as CG requires). The sweeps are *hybrid* Gauss–Seidel: fixed blocks of
+  1024 rows are swept in parallel, each using its own new values and the previous values of the
+  other blocks (decision D-023);
 * an over-correction factor of 1.8 on the coarse-grid correction;
 * a dense Cholesky solve below 200 unknowns.
 
-The hierarchy is built once per outer iteration and reused by all pressure solves of that
-iteration. Convergence uses OpenFOAM's scale-independent normalised residual
+The aggregation is built once per run. Each outer iteration refreshes only the coarse
+coefficients, and all pressure solves of that iteration reuse the result. Convergence uses OpenFOAM's scale-independent normalised residual
 `Σ|b − Ax| / (Σ|Ax − A x̄| + |b − A x̄|)`.
 
 ## Turbulence models
@@ -184,15 +186,17 @@ least-squares velocity gradient the solver uses.
 
 ## Performance
 
-The solver is single-threaded at present (FTLE post-processing uses threads). As a guide:
+The solver is multithreaded (rayon). Results do not depend on the number of threads
+(decision D-023). As a guide, for a release build on a desktop CPU:
 
-| Case | Cost |
-|---|---|
-| 13k-cell laminar cylinder | 150 L/U (13 900 steps) in under 8 minutes |
-| 33k-cell URANS airfoil | About 0.1 s per step |
+| Case | 1 thread | 4 threads |
+|---|---|---|
+| 25k-cell backward-facing step, 712 steps (Courant 1.2–2) | 40 s | 19 s |
 
-Both figures are for a release build on a desktop CPU. Pressure solves take most of the time;
-AMG keeps the iteration count growing only slowly with the mesh size.
+Before the threading work the same case took about 75 s. About 60 % of the time goes to the
+pressure solves; AMG keeps their iteration count growing only slowly with the mesh size. The
+coarse multigrid levels are too small to share among threads, which limits the speed-up. Small
+meshes (below about 4000 cells) gain little, because short loops run serially.
 
 ## References
 

@@ -26,6 +26,12 @@ pub fn cell_adjacency(mesh: &PolyMesh2d) -> Vec<Vec<usize>> {
             adj[b].push(a);
         }
     }
+    // The hash map visits edges in an arbitrary order that changes from run
+    // to run; sorted lists make the renumbering (and so the mesh files)
+    // reproducible.
+    for nbs in &mut adj {
+        nbs.sort_unstable();
+    }
     adj
 }
 

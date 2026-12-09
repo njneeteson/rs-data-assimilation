@@ -164,10 +164,42 @@ Pure Rust, cross-platform and immediate-mode, so the UI code is short. Coloured 
 contours and arrows are built as egui meshes. Frames load in a background thread with a cache.
 For 2D meshes of up to around 100k cells this is fast enough. A GPU path can come with 3D.
 
-## D-023: Single-threaded solver for now
+## D-023: Deterministic multithreading
 
-Simplicity first. Parallel assembly and matrix-vector products (rayon) are on the roadmap. FTLE
-particle advection is already threaded, because it is embarrassingly parallel.
+The solver runs on all cores through rayon (`rsda run --threads N` to limit it), and its results do
+not depend on the thread count: a run on 1 thread and on 16 gives the same bits. This matters for
+data assimilation and for debugging, where a difference between two runs must mean a difference
+in the inputs. The rules, in `parallel.rs`:
+
+* element-wise loops compute each element from its index alone;
+* reductions add fixed chunks of 1024 elements, then the chunk sums in order;
+* face loops that add to the owner and the neighbour cell are written as per-cell gathers over
+  the cell's faces in ascending order, the order the serial face loop used, so the sums are the
+  same bit for bit;
+* the x and y momentum components are solved concurrently (they are independent systems).
+
+Gauss–Seidel, the AMG smoother, is sequential by nature. It became **hybrid Gauss–Seidel** (as
+in hypre): fixed blocks of 1024 rows, Gauss–Seidel inside a block, the previous iterate across
+blocks. The blocks do not depend on the thread count, and with the bandwidth-reducing cell order
+few couplings cross them; on the 25k-cell step case the total pressure iterations changed by
+under 1 %. DILU, used for momentum and turbulence, stays sequential.
+
+The AMG **aggregation is kept for the whole run** and only the coarse coefficients are refreshed
+per outer iteration, through index maps built with the hierarchy (OpenFOAM's GAMG also
+agglomerates once). Iteration counts were unchanged (within 1 %) and the set-up now costs under
+1 % of the run.
+
+Determinism also required reproducible meshes: the cell renumbering and the Delaunay cavity used
+hash-set iteration order, which changes from run to run, so meshing the same case twice could
+number cells differently. Both now use sorted orders; tests check that meshing twice gives the
+same mesh and that 1 and 3 threads give the same results.
+
+* **Why not domain decomposition (MPI):** shared memory covers a workstation, and 2D meshes are
+  small. Domain decomposition would change the numerics with the number of parts.
+* **Why not plain parallel scatter with atomics:** the order of floating-point additions would
+  change between runs.
+
+FTLE particle advection is threaded separately; it is embarrassingly parallel.
 
 ## D-024: A structured block mesher for the rectangular benchmarks
 

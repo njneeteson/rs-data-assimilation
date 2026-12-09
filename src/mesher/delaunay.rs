@@ -183,9 +183,13 @@ impl Triangulation {
         }
         // Repair: every boundary edge must be visible from p. Inconsistent
         // floating-point predicates can violate this; drop offenders.
+        // Hash-set order changes from run to run: visit the triangles in
+        // sorted order so the mesh is reproducible.
         loop {
             let mut offender = None;
-            'search: for &t in &inside {
+            let mut sorted: Vec<usize> = inside.iter().copied().collect();
+            sorted.sort_unstable();
+            'search: for &t in &sorted {
                 for i in 0..3 {
                     let n = self.triangles[t].nbr[i];
                     if n != NONE && inside.contains(&n) {
@@ -206,7 +210,9 @@ impl Triangulation {
                 None => break,
             }
         }
-        inside.into_iter().collect()
+        let mut cavity: Vec<usize> = inside.into_iter().collect();
+        cavity.sort_unstable();
+        cavity
     }
 
     /// The part of `set` connected to `seed` through shared edges.

@@ -11,7 +11,9 @@ use super::colormap::Colormap;
 use super::contour;
 use super::dataset::{Dataset, Frame};
 use super::geometry::MeshGeometry;
+use super::units::DisplayUnits;
 use super::view::{ContourColour, ViewSettings};
+use uom::si::length::meter;
 use crate::geometry::Vec2;
 use crate::egui::epaint::Mesh;
 use crate::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
@@ -46,12 +48,13 @@ pub struct ViewInput<'a> {
     pub frame_index: usize,
     pub settings: &'a ViewSettings,
     pub camera: &'a Camera,
+    pub units: &'a DisplayUnits,
 }
 
 pub fn paint(painter: &Painter, rect: Rect, input: &ViewInput, cache: &mut ViewCache) {
     let geom = &input.data.geometry;
     painter.rect_filled(rect, 0.0, Color32::from_gray(235));
-    let color_range = input.settings.color_range(input.frame, input.data);
+    let color_range = input.settings.color_range(input.frame, input.data, input.units);
     if let (Some(field), Some(range)) = (input.settings.color_field.as_deref(), color_range) {
         update_color_layer(&mut cache.color, geom, input, field, range);
         paint_color_layer(painter, rect, input.camera, &cache.color);
@@ -60,7 +63,7 @@ pub fn paint(painter: &Painter, rect: Rect, input: &ViewInput, cache: &mut ViewC
         paint_mesh_lines(painter, rect, input.camera, geom);
     }
     if let (Some(field), Some(range)) =
-        (input.settings.contour_field.as_deref(), input.settings.contour_value_range(input.frame, input.data))
+        (input.settings.contour_field.as_deref(), input.settings.contour_value_range(input.frame, input.data, input.units))
     {
         update_contours(&mut cache.contours, geom, input, field, range);
         paint_contours(painter, rect, input.camera, &cache.contours);
@@ -69,8 +72,13 @@ pub fn paint(painter: &Painter, rect: Rect, input: &ViewInput, cache: &mut ViewC
     if input.settings.show_vectors {
         paint_vectors(painter, rect, input.camera, geom, input.frame, input.settings.vector_spacing);
     }
+    if let Some((unit_m, name)) = input.units.ruler_unit() {
+        let per_world = geom.length_scale.get::<meter>() / unit_m;
+        super::rulers::paint(painter, rect, input.camera, per_world, name);
+    }
     if let (Some(field), Some(range)) = (input.settings.color_field.as_deref(), color_range) {
-        paint_colorbar(painter, rect, field, range, input.settings.colormap, input.settings.reversed);
+        let s = input.settings;
+        paint_colorbar(painter, rect, field, range, s.colormap, s.reversed, input.units);
     }
 }
 
@@ -207,7 +215,8 @@ fn paint_vectors(painter: &Painter, rect: Rect, camera: &Camera, geom: &MeshGeom
     }
 }
 
-fn paint_colorbar(painter: &Painter, rect: Rect, field: &str, range: (f64, f64), cmap: Colormap, reversed: bool) {
+fn paint_colorbar(painter: &Painter, rect: Rect, field: &str, range: (f64, f64), cmap: Colormap, reversed: bool, units: &DisplayUnits) {
+    let affine = units.affine(field);
     let bar = Rect::from_min_size(Pos2::new(rect.right() - 70.0, rect.top() + 30.0), egui::vec2(16.0, (rect.height() - 60.0).clamp(40.0, 300.0)));
     let panel = bar.expand2(egui::vec2(52.0, 22.0)).translate(egui::vec2(24.0, 0.0));
     painter.rect_filled(panel.intersect(rect), 4.0, Color32::from_white_alpha(200));
@@ -225,18 +234,9 @@ fn paint_colorbar(painter: &Painter, rect: Rect, field: &str, range: (f64, f64),
         let t = k as f64 / 4.0;
         let value = range.0 + t * (range.1 - range.0);
         let y = bar.bottom() - t as f32 * bar.height();
-        painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, format_value(value), font.clone(), text);
+        painter.text(Pos2::new(bar.right() + 4.0, y), Align2::LEFT_CENTER, format_value(affine.to_shown(value)), font.clone(), text);
     }
-    painter.text(Pos2::new(bar.center().x, bar.top() - 6.0), Align2::CENTER_BOTTOM, field_label(field), FontId::proportional(12.0), text);
-}
-
-/// A field name with its SI unit, e.g. `p [Pa]` (units from
-/// `crate::io::fields`; result files store SI values).
-pub fn field_label(name: &str) -> String {
-    match crate::io::fields::kind(name).map(|k| k.symbol()) {
-        Some(unit) if !unit.is_empty() => format!("{name} [{unit}]"),
-        _ => name.to_string(),
-    }
+    painter.text(Pos2::new(bar.center().x, bar.top() - 6.0), Align2::CENTER_BOTTOM, units.label(field), FontId::proportional(12.0), text);
 }
 
 /// Short numeric labels.

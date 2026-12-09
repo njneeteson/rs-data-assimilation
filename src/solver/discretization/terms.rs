@@ -12,6 +12,8 @@
 //! * boundary faces are described by [`FaceCondition`]s.
 
 use super::equation::FvEquation;
+use super::gather_faces;
+use crate::parallel;
 use crate::config::ConvectionScheme;
 use crate::mesh::FvMesh;
 use crate::solver::boundary::FaceCondition;
@@ -50,11 +52,11 @@ impl TimeCoeffs {
 
 /// `d(phi)/dt` (implicit in the new value).
 pub fn ddt<T: FieldValue>(eq: &mut FvEquation<T>, mesh: &FvMesh, k: TimeCoeffs, old: &[T], old_old: &[T]) {
-    for c in 0..mesh.n_cells() {
+    parallel::update2(&mut eq.matrix.diag, &mut eq.source, |c, d, s| {
         let v = mesh.cell_volume[c];
-        eq.matrix.diag[c] += k.c0 * v;
-        eq.source[c] -= (old[c] * k.c1 + old_old[c] * k.c2) * v;
-    }
+        *d += k.c0 * v;
+        *s -= (old[c] * k.c1 + old_old[c] * k.c2) * v;
+    });
 }
 
 // ----------------------------------------------------------------------
@@ -74,30 +76,44 @@ pub fn convection<T: FieldValue>(
     grad: Option<&[T::Grad]>,
 ) {
     let n_internal = mesh.n_internal_faces();
-    for f in 0..n_internal {
-        let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
-        let flux_f = flux[f];
-        // Implicit upwind.
-        eq.matrix.diag[o] += flux_f.max(0.0);
-        eq.matrix.upper[f] += flux_f.min(0.0);
-        eq.matrix.diag[n] -= flux_f.min(0.0);
-        eq.matrix.lower[f] -= flux_f.max(0.0);
-        // Deferred correction.
-        if scheme != ConvectionScheme::Upwind {
+    // Implicit upwind: off-diagonals per face...
+    let m = &mut eq.matrix;
+    parallel::update2(&mut m.upper, &mut m.lower, |f, u, l| {
+        *u += flux[f].min(0.0);
+        *l -= flux[f].max(0.0);
+    });
+    // ...deferred correction per face...
+    let correction: Vec<T> = if scheme == ConvectionScheme::Upwind {
+        Vec::new()
+    } else {
+        parallel::collect(n_internal, |f| {
+            let flux_f = flux[f];
+            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
             let upwind_value = if flux_f >= 0.0 { field.cells[o] } else { field.cells[n] };
             let face_value = higher_order_face_value(mesh, f, field, scheme, grad, flux_f);
-            let correction = (face_value - upwind_value) * flux_f;
-            eq.source[o] -= correction;
-            eq.source[n] += correction;
+            (face_value - upwind_value) * flux_f
+        })
+    };
+    // ...and the diagonal and source per cell.
+    gather_faces(mesh, &mut eq.matrix.diag, &mut eq.source, |f, is_owner, d, s| {
+        if f < n_internal {
+            if is_owner {
+                *d += flux[f].max(0.0);
+                if !correction.is_empty() {
+                    *s -= correction[f];
+                }
+            } else {
+                *d -= flux[f].min(0.0);
+                if !correction.is_empty() {
+                    *s += correction[f];
+                }
+            }
+        } else {
+            let (a, value) = conds[f - n_internal].value_coeffs(mesh.boundary_normal_distance(f));
+            *d += flux[f] * a;
+            *s -= value * flux[f];
         }
-    }
-    for (b, cond) in conds.iter().enumerate() {
-        let f = b + n_internal;
-        let (a, value) = cond.value_coeffs(mesh.boundary_normal_distance(f));
-        let o = mesh.owner[f];
-        eq.matrix.diag[o] += flux[f] * a;
-        eq.source[o] -= value * flux[f];
-    }
+    });
 }
 
 /// Face value of an internal face for a higher-order scheme.
@@ -161,47 +177,56 @@ pub fn diffusion<T: FieldValue>(
     grad: Option<&[T::Grad]>,
 ) -> Vec<T> {
     let n_internal = mesh.n_internal_faces();
-    let mut correction_flux = vec![T::default(); n_internal];
-    for f in 0..n_internal {
-        let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
-        let a = gamma_face[f] * mesh.diffusion_coeff[f];
-        eq.matrix.diag[o] += a;
-        eq.matrix.diag[n] += a;
-        eq.matrix.upper[f] -= a;
-        eq.matrix.lower[f] -= a;
-        if let Some(g) = grad {
+    let coeff = |f: usize| gamma_face[f] * mesh.diffusion_coeff[f];
+    let m = &mut eq.matrix;
+    parallel::update2(&mut m.upper, &mut m.lower, |f, u, l| {
+        let a = coeff(f);
+        *u -= a;
+        *l -= a;
+    });
+    let correction_flux: Vec<T> = parallel::collect(n_internal, |f| match grad {
+        Some(g) => {
+            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
             let w = mesh.weight[f];
             let k = mesh.non_orth_correction[f];
             let face_grad_dot_k = T::grad_dot(&g[o], k) * w + T::grad_dot(&g[n], k) * (1.0 - w);
-            let corr = face_grad_dot_k * gamma_face[f];
-            eq.source[o] += corr;
-            eq.source[n] -= corr;
-            correction_flux[f] = corr;
+            face_grad_dot_k * gamma_face[f]
         }
-    }
-    for (b, cond) in conds.iter().enumerate() {
-        let f = b + n_internal;
+        None => T::default(),
+    });
+    gather_faces(mesh, &mut eq.matrix.diag, &mut eq.source, |f, is_owner, d, s| {
+        if f < n_internal {
+            *d += coeff(f);
+            if grad.is_some() {
+                if is_owner {
+                    *s += correction_flux[f];
+                } else {
+                    *s -= correction_flux[f];
+                }
+            }
+            return;
+        }
         let o = mesh.owner[f];
-        match *cond {
+        match conds[f - n_internal] {
             FaceCondition::Value(v) => {
-                let a = gamma_face[f] * mesh.diffusion_coeff[f];
-                eq.matrix.diag[o] += a;
-                eq.source[o] += v * a;
+                let a = coeff(f);
+                *d += a;
+                *s += v * a;
                 // Non-orthogonal correction: the cell centre is offset from
                 // the face normal through the face centre by `k_b`, so
                 // d phi/dn = (phi_b - phi_P - grad phi_P . k_b) / d_n.
                 if let Some(g) = grad {
-                    let d = mesh.face_centre[f] - mesh.cell_centre[o];
+                    let dist = mesh.face_centre[f] - mesh.cell_centre[o];
                     let n = mesh.face_normal(f);
-                    let k_b = d - n * n.dot(d);
-                    eq.source[o] -= T::grad_dot(&g[o], k_b) * a;
+                    let k_b = dist - n * n.dot(dist);
+                    *s -= T::grad_dot(&g[o], k_b) * a;
                 }
             }
             FaceCondition::Gradient(g) => {
-                eq.source[o] += g * (gamma_face[f] * mesh.face_area_mag[f]);
+                *s += g * (gamma_face[f] * mesh.face_area_mag[f]);
             }
         }
-    }
+    });
     correction_flux
 }
 
@@ -212,30 +237,26 @@ pub fn diffusion<T: FieldValue>(
 /// Implicit linear sink `+ S_p phi` on the left-hand side (`coeff >= 0`
 /// keeps the matrix diagonally dominant).
 pub fn implicit_sink<T: FieldValue>(eq: &mut FvEquation<T>, mesh: &FvMesh, coeff: &[f64]) {
-    for c in 0..mesh.n_cells() {
-        eq.matrix.diag[c] += coeff[c] * mesh.cell_volume[c];
-    }
+    parallel::update(&mut eq.matrix.diag, |c, d| *d += coeff[c] * mesh.cell_volume[c]);
 }
 
 /// Explicit source `S_u` on the right-hand side (per unit volume).
 pub fn explicit_source<T: FieldValue>(eq: &mut FvEquation<T>, mesh: &FvMesh, s: &[T]) {
-    for c in 0..mesh.n_cells() {
-        eq.source[c] += s[c] * mesh.cell_volume[c];
-    }
+    parallel::update(&mut eq.source, |c, b| *b += s[c] * mesh.cell_volume[c]);
 }
 
 /// A linearised source `S(phi) = s_coeff * phi`: implicit (sink) where the
 /// coefficient is negative, explicit where it is positive — OpenFOAM's
 /// `SuSp`, which keeps the matrix diagonally dominant.
 pub fn linearised_source(eq: &mut FvEquation<f64>, mesh: &FvMesh, s_coeff: &[f64], current: &[f64]) {
-    for c in 0..mesh.n_cells() {
+    parallel::update2(&mut eq.matrix.diag, &mut eq.source, |c, d, b| {
         let v = mesh.cell_volume[c];
         if s_coeff[c] < 0.0 {
-            eq.matrix.diag[c] -= s_coeff[c] * v;
+            *d -= s_coeff[c] * v;
         } else {
-            eq.source[c] += s_coeff[c] * current[c] * v;
+            *b += s_coeff[c] * current[c] * v;
         }
-    }
+    });
 }
 
 #[cfg(test)]

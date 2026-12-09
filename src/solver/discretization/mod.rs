@@ -10,6 +10,36 @@ pub use equation::FvEquation;
 pub use gradient::LeastSquaresGradient;
 pub use terms::TimeCoeffs;
 
+use crate::mesh::FvMesh;
+
+/// Accumulate face contributions into cells, in parallel over cells:
+/// `f(face, is_owner, &mut a[c], &mut b[c])` for every face of every cell
+/// `c`, in ascending face order. This is the parallel form of the usual
+/// serial loop over faces that adds to the owner and the neighbour; since a
+/// cell sees its faces in the same (ascending) order, the sums are the
+/// same, bit for bit.
+pub fn gather_faces<A: Send, B: Send>(
+    mesh: &FvMesh,
+    a: &mut [A],
+    b: &mut [B],
+    f: impl Fn(usize, bool, &mut A, &mut B) + Sync,
+) {
+    crate::parallel::update2(a, b, |c, x, y| {
+        for &face in &mesh.cell_faces[c] {
+            f(face, mesh.owner[face] == c, x, y);
+        }
+    });
+}
+
+/// One-output form of [`gather_faces`].
+pub fn gather_faces1<A: Send>(mesh: &FvMesh, a: &mut [A], f: impl Fn(usize, bool, &mut A) + Sync) {
+    crate::parallel::update(a, |c, x| {
+        for &face in &mesh.cell_faces[c] {
+            f(face, mesh.owner[face] == c, x);
+        }
+    });
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

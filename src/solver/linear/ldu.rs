@@ -12,6 +12,12 @@
 //! cells and faces, and the face ordering (owner < neighbour, sorted by
 //! owner) gives an upper-triangular structure that incomplete
 //! factorisations can sweep through in order.
+//!
+//! Products are computed row by row from [`CellFaceList`], so rows can be
+//! split between threads (see `crate::parallel`).
+
+use crate::mesh::CellFaceList;
+use crate::parallel;
 
 /// Face-to-cell addressing shared by every matrix on a mesh.
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +27,8 @@ pub struct LduAddressing<'a> {
     /// Neighbour (upper-index cell) of each internal face.
     pub upper: &'a [usize],
     pub n_cells: usize,
+    /// The internal faces of each cell (for row-wise, parallel products).
+    pub cells: &'a CellFaceList,
 }
 
 /// Matrix coefficients.
@@ -36,37 +44,31 @@ impl LduMatrix {
         Self { diag: vec![0.0; n_cells], upper: vec![0.0; n_internal_faces], lower: vec![0.0; n_internal_faces] }
     }
 
-    /// `y = A x`.
-    pub fn multiply(&self, addr: LduAddressing, x: &[f64], y: &mut [f64]) {
-        for c in 0..addr.n_cells {
-            y[c] = self.diag[c] * x[c];
-        }
-        for f in 0..self.upper.len() {
-            let (l, u) = (addr.lower[f], addr.upper[f]);
-            y[l] += self.upper[f] * x[u];
-            y[u] += self.lower[f] * x[l];
-        }
-    }
-
-    /// Sum of each row (used for residual normalisation).
-    pub fn row_sums(&self, addr: LduAddressing) -> Vec<f64> {
-        let mut s = self.diag.clone();
-        for f in 0..self.upper.len() {
-            s[addr.lower[f]] += self.upper[f];
-            s[addr.upper[f]] += self.lower[f];
+    /// `sum_nb a_nb x_nb` of row `c`, adding to `start`. The faces are
+    /// visited in ascending order, as a serial face loop would add them.
+    #[inline]
+    fn row_off_diagonal(&self, addr: LduAddressing, x: &[f64], c: usize, start: f64) -> f64 {
+        let mut s = start;
+        for &f in addr.cells.of(c) {
+            s += if addr.lower[f] == c { self.upper[f] * x[addr.upper[f]] } else { self.lower[f] * x[addr.lower[f]] };
         }
         s
     }
 
+    /// `y = A x` (row-parallel).
+    pub fn multiply(&self, addr: LduAddressing, x: &[f64], y: &mut [f64]) {
+        parallel::fill(&mut y[..addr.n_cells], |c| self.row_off_diagonal(addr, x, c, self.diag[c] * x[c]));
+    }
+
+    /// Sum of each row (used for residual normalisation).
+    pub fn row_sums(&self, addr: LduAddressing) -> Vec<f64> {
+        let ones = vec![1.0; addr.n_cells];
+        parallel::collect(addr.n_cells, |c| self.row_off_diagonal(addr, &ones, c, self.diag[c]))
+    }
+
     /// `sum_nb a_nb x_nb` for every cell: the off-diagonal part of `A x`.
     pub fn off_diagonal_product(&self, addr: LduAddressing, x: &[f64]) -> Vec<f64> {
-        let mut y = vec![0.0; addr.n_cells];
-        for f in 0..self.upper.len() {
-            let (l, u) = (addr.lower[f], addr.upper[f]);
-            y[l] += self.upper[f] * x[u];
-            y[u] += self.lower[f] * x[l];
-        }
-        y
+        parallel::collect(addr.n_cells, |c| self.row_off_diagonal(addr, x, c, 0.0))
     }
 
     pub fn is_symmetric(&self) -> bool {

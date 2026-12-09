@@ -6,6 +6,7 @@
 
 use super::colormap::Colormap;
 use super::dataset::{Dataset, Frame};
+use super::units::{Affine, DisplayUnits};
 use crate::egui::{ComboBox, DragValue, Ui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct ViewSettings {
     pub colormap: Colormap,
     pub reversed: bool,
     pub range: RangeMode,
+    /// Manual limits, stored in SI (shown in the current display units).
     pub manual_range: (f64, f64),
     /// Make the range symmetric about zero (for signed fields).
     pub symmetric: bool,
@@ -83,18 +85,22 @@ impl ViewSettings {
         }
     }
 
-    /// The colour range for the current frame.
-    pub fn color_range(&self, frame: &Frame, data: &Dataset) -> Option<(f64, f64)> {
+    /// The colour range for the current frame (SI).
+    pub fn color_range(&self, frame: &Frame, data: &Dataset, units: &DisplayUnits) -> Option<(f64, f64)> {
         let field = self.color_field.as_deref()?;
-        resolve_range(self.range, self.manual_range, self.symmetric, field, frame, data)
+        resolve_range(self.range, self.manual_range, self.symmetric, field, frame, data, units.affine(field))
     }
 
-    pub fn contour_value_range(&self, frame: &Frame, data: &Dataset) -> Option<(f64, f64)> {
+    /// The contour range for the current frame (SI).
+    pub fn contour_value_range(&self, frame: &Frame, data: &Dataset, units: &DisplayUnits) -> Option<(f64, f64)> {
         let field = self.contour_field.as_deref()?;
-        resolve_range(self.contour_range, self.contour_manual_range, false, field, frame, data)
+        resolve_range(self.contour_range, self.contour_manual_range, false, field, frame, data, units.affine(field))
     }
 }
 
+/// The SI range of `field`. "Symmetric about 0" refers to the values shown
+/// (e.g. `Cp = 0`, which is `p = p_ref`), so it is applied after `affine`.
+#[allow(clippy::too_many_arguments)]
 fn resolve_range(
     mode: RangeMode,
     manual: (f64, f64),
@@ -102,13 +108,15 @@ fn resolve_range(
     field: &str,
     frame: &Frame,
     data: &Dataset,
+    affine: Affine,
 ) -> Option<(f64, f64)> {
-    let (mut lo, mut hi) = match mode {
+    let si = match mode {
         RangeMode::Frame => frame.range(field)?,
         RangeMode::Robust => frame.robust_range(field, &data.geometry.areas)?,
         RangeMode::AllFrames => data.global_range(field).or_else(|| frame.range(field))?,
         RangeMode::Manual => manual,
     };
+    let (mut lo, mut hi) = affine.range_to_shown(si);
     if symmetric && mode != RangeMode::Manual {
         let m = lo.abs().max(hi.abs());
         (lo, hi) = (-m, m);
@@ -116,11 +124,14 @@ fn resolve_range(
     if hi - lo <= 1e-300 {
         hi = lo + 1e-12_f64.max(lo.abs() * 1e-9);
     }
-    Some((lo, hi))
+    if (lo, hi) == affine.range_to_shown(si) {
+        return Some(si); // Unchanged: no round trip.
+    }
+    Some(affine.range_to_si((lo, hi)))
 }
 
 /// The settings panel of one view.
-pub fn settings_ui(ui: &mut Ui, id: usize, s: &mut ViewSettings, fields: &[String]) {
+pub fn settings_ui(ui: &mut Ui, id: usize, s: &mut ViewSettings, fields: &[String], units: &DisplayUnits) {
     ui.label("Colour field");
     field_combo(ui, ("colour", id), &mut s.color_field, fields);
     if s.color_field.is_some() {
@@ -132,7 +143,8 @@ pub fn settings_ui(ui: &mut Ui, id: usize, s: &mut ViewSettings, fields: &[Strin
             });
             ui.checkbox(&mut s.reversed, "reverse");
         });
-        range_ui(ui, ("crange", id), &mut s.range, &mut s.manual_range);
+        let affine = units.affine(s.color_field.as_deref().unwrap_or(""));
+        range_ui(ui, ("crange", id), &mut s.range, &mut s.manual_range, affine);
         ui.horizontal(|ui| {
             ui.checkbox(&mut s.symmetric, "symmetric about 0");
             ui.checkbox(&mut s.smooth, "smooth");
@@ -157,7 +169,8 @@ pub fn settings_ui(ui: &mut Ui, id: usize, s: &mut ViewSettings, fields: &[Strin
                     ui.selectable_value(&mut s.contour_colour, ContourColour::ByLevel, "by level");
                 });
         });
-        range_ui(ui, ("ctrange", id), &mut s.contour_range, &mut s.contour_manual_range);
+        let affine = units.affine(s.contour_field.as_deref().unwrap_or(""));
+        range_ui(ui, ("ctrange", id), &mut s.contour_range, &mut s.contour_manual_range, affine);
     }
     ui.separator();
     ui.horizontal(|ui| {
@@ -178,7 +191,9 @@ fn field_combo(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, value: &
     });
 }
 
-fn range_ui(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, mode: &mut RangeMode, manual: &mut (f64, f64)) {
+/// Range controls; manual limits are edited in the units shown and stored
+/// in SI.
+fn range_ui(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, mode: &mut RangeMode, manual: &mut (f64, f64), affine: Affine) {
     ui.horizontal(|ui| {
         ui.label("range");
         ComboBox::from_id_salt(id)
@@ -196,9 +211,17 @@ fn range_ui(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, mode: &mut 
             });
     });
     if *mode == RangeMode::Manual {
+        let shown = affine.range_to_shown(*manual);
+        let (mut lo, mut hi) = shown;
+        let speed = ((hi - lo).abs() * 0.005).max(1e-9);
         ui.horizontal(|ui| {
-            ui.add(DragValue::new(&mut manual.0).speed(0.01).prefix("min "));
-            ui.add(DragValue::new(&mut manual.1).speed(0.01).prefix("max "));
+            ui.add(DragValue::new(&mut lo).speed(speed).prefix("min "));
+            ui.add(DragValue::new(&mut hi).speed(speed).prefix("max "));
         });
+        // Write back only on an edit, so the SI values do not drift by
+        // round-off from frame to frame.
+        if (lo, hi) != shown {
+            *manual = affine.range_to_si((lo, hi));
+        }
     }
 }

@@ -154,6 +154,55 @@ fn urans_case_runs() {
 #[test]
 fn lid_driven_cavity_meshes_checks_and_runs() {
     let dir = case_dir("cavity");
+    let config = write_cavity(&dir, "10 mm", "20 s");
+    let (mesh, _) = rsda::mesher::mesh_case(&config).unwrap();
+    assert_eq!(mesh.n_cells(), 100, "10 x 10 cells");
+    let fv = case::save_mesh(&dir, &mesh).unwrap();
+    let report = rsda::check::check_case(&config, &fv);
+    assert!(!report.has_errors(), "{report}");
+
+    let summary = run_case(&dir, RunOptions { resume: false, quiet: true }).unwrap();
+    assert_eq!(summary.steps, 200);
+    // The lid drags the top of the cavity along +x and the return flow
+    // runs along -x lower down; nothing exceeds the lid speed by much.
+    let (_, file) = last_file(&dir);
+    let u = file.cell_array("U").unwrap();
+    let ux: Vec<f64> = u.values.chunks(u.components).map(|c| c[0]).collect();
+    let (min, max) = ux.iter().fold((0.0f64, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    assert!(max > 0.002 && max < 0.012, "max u = {max} m/s");
+    assert!(min < -0.0005, "min u = {min} m/s");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The parallel kernels split work independently of the thread count, so a
+/// run must give the same bits on 1 thread and on several. The mesh is large
+/// enough for every parallel path (multigrid, hybrid Gauss-Seidel blocks).
+#[test]
+fn results_do_not_depend_on_the_thread_count() {
+    let run_with = |threads: usize| {
+        let dir = case_dir(&format!("threads{threads}"));
+        let config = write_cavity(&dir, "1.4 mm", "1 s");
+        let (mesh, _) = rsda::mesher::mesh_case(&config).unwrap();
+        assert!(mesh.n_cells() >= rsda::parallel::MIN_PARALLEL, "{} cells", mesh.n_cells());
+        case::save_mesh(&dir, &mesh).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| run_case(&dir, RunOptions { resume: false, quiet: true })).unwrap();
+        let (_, file) = last_file(&dir);
+        let fields: Vec<Vec<f64>> = ["U", "p"].iter().map(|n| file.cell_array(n).unwrap().values.clone()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        fields
+    };
+    let one = run_with(1);
+    let several = run_with(3);
+    for (name, (a, b)) in ["U", "p"].iter().zip(one.iter().zip(&several)) {
+        let differing = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        let max_diff = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+        assert_eq!(differing, 0, "{name}: {differing} of {} values differ (max {max_diff:e})", a.len());
+    }
+}
+
+/// A lid-driven cavity case (0.1 m box) with uniform cells of `cell_size`.
+fn write_cavity(dir: &Path, cell_size: &str, end_time: &str) -> CaseConfig {
     let options = PresetOptions {
         description: "cavity end-to-end test".into(),
         flow: FlowPreset::LidDrivenCavity,
@@ -172,28 +221,23 @@ fn lid_driven_cavity_meshes_checks_and_runs() {
     };
     let text = render(&options)
         .unwrap()
-        .replace("cell_size = \"0.00125 m\"", "cell_size = \"10 mm\"")
-        .replace("wall_cell_size = \"2.500e-4 m\"", "wall_cell_size = \"10 mm\"")
-        .replace("end_time = \"400 s\"", "end_time = \"20 s\"")
+        .replace("cell_size = \"0.00125 m\"", &format!("cell_size = \"{cell_size}\""))
+        .replace("wall_cell_size = \"2.500e-4 m\"", &format!("wall_cell_size = \"{cell_size}\""))
+        .replace("end_time = \"400 s\"", &format!("end_time = \"{end_time}\""))
         .replace("adaptive = true", "adaptive = false")
-        .replace("write_interval = \"10 s\"", "write_interval = \"20 s\"");
-    std::fs::write(case::config_path(&dir), text).unwrap();
-    let config = CaseConfig::load(&case::config_path(&dir)).unwrap();
-    let (mesh, _) = rsda::mesher::mesh_case(&config).unwrap();
-    assert_eq!(mesh.n_cells(), 100, "10 x 10 cells");
-    let fv = case::save_mesh(&dir, &mesh).unwrap();
-    let report = rsda::check::check_case(&config, &fv);
-    assert!(!report.has_errors(), "{report}");
+        .replace("write_interval = \"10 s\"", &format!("write_interval = \"{end_time}\""));
+    std::fs::write(case::config_path(dir), text).unwrap();
+    CaseConfig::load(&case::config_path(dir)).unwrap()
+}
 
-    let summary = run_case(&dir, RunOptions { resume: false, quiet: true }).unwrap();
-    assert_eq!(summary.steps, 200);
-    // The lid drags the top of the cavity along +x and the return flow
-    // runs along -x lower down; nothing exceeds the lid speed by much.
-    let (_, file) = last_file(&dir);
-    let u = file.cell_array("U").unwrap();
-    let ux: Vec<f64> = u.values.chunks(u.components).map(|c| c[0]).collect();
-    let (min, max) = ux.iter().fold((0.0f64, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-    assert!(max > 0.002 && max < 0.012, "max u = {max} m/s");
-    assert!(min < -0.0005, "min u = {min} m/s");
+/// Meshing the same case twice gives the same mesh (no hash-order effects).
+#[test]
+fn meshing_is_reproducible() {
+    let dir = case_dir("reproducible");
+    write_case(&dir, Approach::Laminar);
+    let config = CaseConfig::load(&case::config_path(&dir)).unwrap();
+    let (mesh_a, _) = rsda::mesher::mesh_case(&config).unwrap();
+    let (mesh_b, _) = rsda::mesher::mesh_case(&config).unwrap();
+    assert!(mesh_a == mesh_b, "two meshes of the same case differ");
     let _ = std::fs::remove_dir_all(&dir);
 }

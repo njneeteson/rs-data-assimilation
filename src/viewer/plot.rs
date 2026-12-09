@@ -16,6 +16,9 @@ pub struct PlotSettings {
     /// Fit the y axis to all values, instead of ignoring the extreme 1 %
     /// at each end (start-up spikes).
     pub full_range: bool,
+    /// Seconds per unit of the time axis when it shows `t U/L`; `None`
+    /// shows seconds.
+    pub time_unit: Option<f64>,
 }
 
 /// Room around the plot rectangle for the axis labels.
@@ -69,7 +72,7 @@ pub fn show(ui: &mut Ui, history: &History, settings: &mut PlotSettings, time: f
             rect.bottom() - ((v - lo) / (hi - lo)) as f32 * rect.height(),
         )
     };
-    axes(&painter, rect, (t0, t1), (lo, hi), settings.log_y);
+    axes(&painter, rect, (t0, t1), (lo, hi), settings.log_y, settings.time_unit);
 
     let now = time.clamp(t0, t1);
     let now_x = to_screen(now, lo).x;
@@ -131,7 +134,7 @@ fn value_at(times: &[f64], history: &History, j: usize, t: f64) -> f64 {
     if tb > ta { va + (vb - va) * (t - ta) / (tb - ta) } else { vb }
 }
 
-fn axes(painter: &egui::Painter, rect: Rect, (t0, t1): (f64, f64), (lo, hi): (f64, f64), log: bool) {
+fn axes(painter: &egui::Painter, rect: Rect, (t0, t1): (f64, f64), (lo, hi): (f64, f64), log: bool, time_unit: Option<f64>) {
     painter.rect_stroke(rect, 0.0, Stroke::new(0.5, Color32::GRAY), egui::StrokeKind::Middle);
     let font = FontId::proportional(10.0);
     let grey = Color32::DARK_GRAY;
@@ -144,8 +147,12 @@ fn axes(painter: &egui::Painter, rect: Rect, (t0, t1): (f64, f64), (lo, hi): (f6
         painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(0.5, Color32::LIGHT_GRAY));
     }
     let below = rect.bottom() + 3.0;
-    painter.text(Pos2::new(rect.left(), below), Align2::LEFT_TOP, format!("t = {} s", format_value(t0)), font.clone(), grey);
-    painter.text(Pos2::new(rect.right(), below), Align2::RIGHT_TOP, format!("{} s", format_value(t1)), font, grey);
+    let (first, last) = match time_unit {
+        Some(unit) => (format!("t U/L = {}", format_value(t0 / unit)), format_value(t1 / unit)),
+        None => (format!("t = {} s", format_value(t0)), format!("{} s", format_value(t1))),
+    };
+    painter.text(Pos2::new(rect.left(), below), Align2::LEFT_TOP, first, font.clone(), grey);
+    painter.text(Pos2::new(rect.right(), below), Align2::RIGHT_TOP, last, font, grey);
 }
 
 #[cfg(test)]

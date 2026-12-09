@@ -8,6 +8,7 @@
 //! * [`renumber`] — bandwidth-reducing cell ordering.
 //! * [`quality`] — mesh quality statistics.
 
+pub mod cell_faces;
 pub mod fv_mesh;
 pub mod gmsh_io;
 pub mod lookup;
@@ -16,6 +17,7 @@ pub mod poly_mesh;
 pub mod quality;
 pub mod renumber;
 
+pub use cell_faces::CellFaceList;
 pub use fv_mesh::{FvMesh, FvPatch};
 pub use poly_mesh::{Patch, PolyMesh2d};
 pub use quality::QualityReport;

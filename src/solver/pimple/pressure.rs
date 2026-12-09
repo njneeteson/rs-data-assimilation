@@ -15,11 +15,13 @@
 //! Rhie–Chow idea, in OpenFOAM's formulation). A transient consistency
 //! term (`ddtCorr`) makes the result independent of the time step size.
 
+use crate::parallel;
+use crate::solver::discretization::gather_faces1;
 use super::SolverContext;
 use crate::geometry::Vec2;
 use crate::solver::boundary::{FaceCondition, apply_face_conditions, scalar_face_conditions, vector_face_conditions};
 use crate::solver::discretization::{FvEquation, TimeCoeffs, interpolate, terms};
-use crate::solver::linear::{Amg, SolveStats, SolverControls};
+use crate::solver::linear::{SolveStats, SolverControls};
 use crate::solver::state::FlowState;
 
 /// Settings for one corrector.
@@ -39,14 +41,14 @@ pub fn correct(
     time: TimeCoeffs,
     p_prev: &[f64],
     opts: &CorrectorOptions,
-    multigrid: &mut Option<Amg>,
+    multigrid_current: &mut bool,
 ) -> SolveStats {
     let mesh = ctx.mesh;
     let n_internal = mesh.n_internal_faces();
     let diag = &u_eq.matrix.diag;
-    let r_au: Vec<f64> = (0..mesh.n_cells()).map(|c| mesh.cell_volume[c] / diag[c]).collect();
+    let r_au: Vec<f64> = parallel::collect(mesh.n_cells(), |c| mesh.cell_volume[c] / diag[c]);
     let h = u_eq.h_operator(mesh, &state.u.cells);
-    let h_by_a: Vec<Vec2> = h.iter().zip(diag).map(|(h, d)| *h / *d).collect();
+    let h_by_a: Vec<Vec2> = parallel::collect(mesh.n_cells(), |c| h[c] / diag[c]);
 
     // Face values of HbyA: interpolated inside, from the velocity condition
     // on the boundary (fixed velocities stay fixed).
@@ -61,7 +63,7 @@ pub fn correct(
         .collect();
     let h_by_a_face = interpolate::to_faces(mesh, &h_by_a, &h_by_a_boundary);
     let r_au_face = interpolate::to_faces_zero_gradient(mesh, &r_au);
-    let mut flux_h_by_a: Vec<f64> = (0..mesh.n_faces()).map(|f| h_by_a_face[f].dot(mesh.face_area[f])).collect();
+    let mut flux_h_by_a: Vec<f64> = parallel::collect(mesh.n_faces(), |f| h_by_a_face[f].dot(mesh.face_area[f]));
     add_ddt_correction(ctx, state, time, &r_au_face, &mut flux_h_by_a);
 
     // Pressure equation with non-orthogonal correctors.
@@ -74,23 +76,31 @@ pub fn correct(
         let grad_p = Some(ctx.gradient.gradient(mesh, &state.p));
         let mut p_eq = FvEquation::<f64>::new(mesh);
         let correction = terms::diffusion(&mut p_eq, mesh, &r_au_face, &p_conds, grad_p.as_deref());
-        for f in 0..mesh.n_faces() {
-            p_eq.source[mesh.owner[f]] -= flux_h_by_a[f];
-            if f < n_internal {
-                p_eq.source[mesh.neighbour[f]] += flux_h_by_a[f];
+        gather_faces1(mesh, &mut p_eq.source, |f, is_owner, b| {
+            if is_owner {
+                *b -= flux_h_by_a[f];
+            } else {
+                *b += flux_h_by_a[f];
             }
-        }
+        });
         if ctx.pin_pressure {
             // No Dirichlet pressure anywhere: fix the level in cell 0.
             let d = p_eq.matrix.diag[0];
             p_eq.matrix.diag[0] += d;
         }
         // The matrix depends only on rAU, which is fixed for the whole outer
-        // iteration: build the multigrid hierarchy once and reuse it.
-        if multigrid.is_none() {
-            *multigrid = p_eq.multigrid(mesh);
+        // iteration: refresh the multigrid coefficients once per outer
+        // iteration (the aggregation is built once per run).
+        let mut multigrid = ctx.multigrid.lock().expect("multigrid lock");
+        if !*multigrid_current {
+            match multigrid.as_mut() {
+                Some(amg) => amg.update(&p_eq.matrix),
+                None => *multigrid = p_eq.multigrid(mesh),
+            }
+            *multigrid_current = true;
         }
         let s = p_eq.solve_with(mesh, &mut state.p, &opts.controls, multigrid.as_ref());
+        drop(multigrid);
         if k == 0 {
             stats = s;
         } else {
@@ -113,9 +123,7 @@ pub fn correct(
         apply_face_conditions(mesh, &mut state.p, &p_conds);
     }
     let grad_p = ctx.gradient.gradient(mesh, &state.p);
-    for c in 0..mesh.n_cells() {
-        state.u.cells[c] = h_by_a[c] - grad_p[c] * r_au[c];
-    }
+    parallel::fill(&mut state.u.cells, |c| h_by_a[c] - grad_p[c] * r_au[c]);
     let u_conds = vector_face_conditions(mesh, &ctx.u_bcs, &state.u, &state.flux);
     apply_face_conditions(mesh, &mut state.u, &u_conds);
     stats
@@ -130,11 +138,11 @@ fn add_ddt_correction(ctx: &SolverContext, state: &FlowState, time: TimeCoeffs, 
         if coeff == 0.0 {
             continue;
         }
-        for f in 0..mesh.n_internal_faces() {
+        parallel::update(&mut flux[..mesh.n_internal_faces()], |f, flux_f| {
             let w = mesh.weight[f];
             let u_f = u_level.cells[mesh.owner[f]] * w + u_level.cells[mesh.neighbour[f]] * (1.0 - w);
-            flux[f] += r_au_face[f] * (-coeff) * (flux_level[f] - u_f.dot(mesh.face_area[f]));
-        }
+            *flux_f += r_au_face[f] * (-coeff) * (flux_level[f] - u_f.dot(mesh.face_area[f]));
+        });
     }
 }
 
@@ -152,15 +160,14 @@ fn update_fluxes(
     let mesh = ctx.mesh;
     let n_internal = mesh.n_internal_faces();
     let p = &state.p.cells;
-    for f in 0..n_internal {
-        let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
-        let grad_flux = r_au_face[f] * mesh.diffusion_coeff[f] * (p[n] - p[o]) + correction[f];
-        state.flux[f] = flux_h_by_a[f] - grad_flux;
-    }
-    for (b, cond) in p_conds.iter().enumerate() {
-        let f = b + n_internal;
+    parallel::fill(&mut state.flux, |f| {
+        if f < n_internal {
+            let (o, n) = (mesh.owner[f], mesh.neighbour[f]);
+            let grad_flux = r_au_face[f] * mesh.diffusion_coeff[f] * (p[n] - p[o]) + correction[f];
+            return flux_h_by_a[f] - grad_flux;
+        }
         let o = mesh.owner[f];
-        let grad_flux = match *cond {
+        let grad_flux = match p_conds[f - n_internal] {
             FaceCondition::Value(v) => {
                 let a = r_au_face[f] * mesh.diffusion_coeff[f];
                 let mut non_orth = 0.0;
@@ -173,8 +180,8 @@ fn update_fluxes(
             }
             FaceCondition::Gradient(g) => r_au_face[f] * mesh.face_area_mag[f] * g,
         };
-        state.flux[f] = flux_h_by_a[f] - grad_flux;
-    }
+        flux_h_by_a[f] - grad_flux
+    });
 }
 
 /// Sum of `|div(phi)| * dt` relative to the domain volume: a measure of how
@@ -182,11 +189,12 @@ fn update_fluxes(
 pub fn continuity_error(ctx: &SolverContext, flux: &[f64], dt: f64) -> f64 {
     let mesh = ctx.mesh;
     let mut div = vec![0.0; mesh.n_cells()];
-    for f in 0..mesh.n_faces() {
-        div[mesh.owner[f]] += flux[f];
-        if mesh.is_internal(f) {
-            div[mesh.neighbour[f]] -= flux[f];
+    gather_faces1(mesh, &mut div, |f, is_owner, d| {
+        if is_owner {
+            *d += flux[f];
+        } else {
+            *d -= flux[f];
         }
-    }
-    dt * div.iter().map(|d| d.abs()).sum::<f64>() / mesh.total_volume()
+    });
+    dt * parallel::sum_abs(&div) / mesh.total_volume()
 }

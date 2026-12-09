@@ -8,6 +8,7 @@
 //! used by the pressure–velocity coupling.
 
 use crate::mesh::FvMesh;
+use rayon::prelude::*;
 use crate::solver::field::{Field, FieldValue};
 use crate::solver::linear::{Amg, LduAddressing, LduMatrix, SolveStats, SolverControls, pbicgstab, pcg, pcg_with};
 
@@ -22,7 +23,12 @@ pub struct FvEquation<T: FieldValue> {
 
 /// Mesh addressing as the linear solvers need it.
 pub fn addressing(mesh: &FvMesh) -> LduAddressing<'_> {
-    LduAddressing { lower: &mesh.owner[..mesh.n_internal_faces()], upper: &mesh.neighbour, n_cells: mesh.n_cells() }
+    LduAddressing {
+        lower: &mesh.owner[..mesh.n_internal_faces()],
+        upper: &mesh.neighbour,
+        n_cells: mesh.n_cells(),
+        cells: &mesh.internal_cell_faces,
+    }
 }
 
 impl<T: FieldValue> FvEquation<T> {
@@ -95,17 +101,26 @@ impl<T: FieldValue> FvEquation<T> {
     ) -> SolveStats {
         let addr = addressing(mesh);
         let symmetric = self.matrix.is_symmetric();
+        // The components are independent systems with the same matrix:
+        // solve them concurrently.
+        let cells = &field.cells;
+        let solved: Vec<(Vec<f64>, SolveStats)> = (0..T::N)
+            .into_par_iter()
+            .map(|c| {
+                let mut x: Vec<f64> = cells.iter().map(|v| v.component(c)).collect();
+                let b: Vec<f64> = self.source.iter().map(|v| v.component(c)).collect();
+                let stats = if let Some(amg) = amg {
+                    pcg_with(&self.matrix, addr, &mut x, &b, controls, |r, z| amg.apply(r, z))
+                } else if symmetric {
+                    pcg(&self.matrix, addr, &mut x, &b, controls)
+                } else {
+                    pbicgstab(&self.matrix, addr, &mut x, &b, controls)
+                };
+                (x, stats)
+            })
+            .collect();
         let mut worst = SolveStats::default();
-        for c in 0..T::N {
-            let mut x: Vec<f64> = field.cells.iter().map(|v| v.component(c)).collect();
-            let b: Vec<f64> = self.source.iter().map(|v| v.component(c)).collect();
-            let stats = if let Some(amg) = amg {
-                pcg_with(&self.matrix, addr, &mut x, &b, controls, |r, z| amg.apply(r, z))
-            } else if symmetric {
-                pcg(&self.matrix, addr, &mut x, &b, controls)
-            } else {
-                pbicgstab(&self.matrix, addr, &mut x, &b, controls)
-            };
+        for (c, (x, stats)) in solved.into_iter().enumerate() {
             for (v, xi) in field.cells.iter_mut().zip(x) {
                 v.set_component(c, xi);
             }

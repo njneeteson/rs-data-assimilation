@@ -143,6 +143,7 @@ fn print_header(config: &CaseConfig, mesh: &FvMesh, model: &dyn TurbulenceModel,
         mesh.patches.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
     );
     println!("  turbulence: {}", model.name());
+    println!("  threads: {}", crate::parallel::threads());
     println!(
         "  start time {:.6} s, end time {:.6} s, Re = {:.4}",
         scales.to_dim::<Time>(state.time).get::<second>(),

@@ -12,6 +12,7 @@
 * Presets for freestream and channel flows, the lid-driven cavity and the backward-facing step.
 * Well-posedness checks of the boundary conditions (`rsda check`, also run by `rsda run`).
 * Interactive viewer and post-processing (vortex criteria, FTLE).
+* Deterministic multithreading (D-023).
 * Unit-safe configuration and non-dimensional kernels (D-003).
 * Validation on the Re = 100 cylinder, the Re = 100 lid-driven cavity and the Re_S = 400
   backward-facing step.
@@ -26,9 +27,7 @@
 
    The compiler then checks every physics formula, not just the interfaces. This should be done
    before any new model is written.
-2. **Parallelism.** Parallel assembly, matrix-vector products and smoothers (rayon), as the
-   prerequisite for the many forward runs that data assimilation needs.
-3. **Python bindings** (pyo3 plus maturin, in the uv environment). Expose case set-up, run and
+2. **Python bindings** (pyo3 plus maturin, in the uv environment). Expose case set-up, run and
    result access as NumPy arrays, for scripting and for coupling with Python
    data-assimilation tooling.
 

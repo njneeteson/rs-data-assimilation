@@ -57,6 +57,7 @@ pub fn build<'a>(config: &CaseConfig, mesh: &'a FvMesh, scales: &Scales) -> Resu
         // 1 / Re.
         nu: scales.to_nd(config.fluid.kinematic_viscosity()),
         pin_pressure: !has_fixed_pressure(bcs),
+        multigrid: Default::default(),
     };
     Ok(Setup { context, turbulence_bcs: turbulence_bcs(mesh, bcs, scales) })
 }

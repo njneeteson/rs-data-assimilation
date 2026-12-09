@@ -63,6 +63,8 @@ pub struct FvMesh {
     pub patches: Vec<FvPatch>,
     /// Faces of each cell.
     pub cell_faces: Vec<Vec<usize>>,
+    /// Internal faces of each cell, for the parallel matrix kernels.
+    pub internal_cell_faces: super::CellFaceList,
 
     // ---- geometry (non-dimensional) ----
     /// Cell area (volume per unit depth).
@@ -99,6 +101,7 @@ impl FvMesh {
             neighbour: topo.neighbour,
             patches: topo.patches,
             cell_faces: Vec::new(),
+            internal_cell_faces: super::CellFaceList::default(),
             cell_volume: Vec::new(),
             cell_centre: Vec::new(),
             face_centre: Vec::new(),
@@ -109,6 +112,7 @@ impl FvMesh {
             non_orth_correction: Vec::new(),
         };
         fv.cell_faces = fv.compute_cell_faces();
+        fv.internal_cell_faces = super::CellFaceList::new(fv.n_cells(), &fv.owner[..fv.neighbour.len()], &fv.neighbour);
         fv.compute_geometry();
         Ok(fv)
     }
