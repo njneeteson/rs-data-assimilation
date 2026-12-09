@@ -1,0 +1,40 @@
+[package]
+name = "rsda"
+version = "0.1.0"
+edition = "2024"
+description = "2D incompressible Navier-Stokes mesher, PIMPLE solver (URANS/DES/LES) and viewer, built as a base for data assimilation"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+eframe = "0.38.0"
+png = "0.18"
+quick-xml = "0.42.0"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+uom = { version = "0.38.0", features = ["use_serde"] }
+
+[lib]
+name = "rsda"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rsda"
+path = "src/main.rs"
+
+# Numerical code is unusably slow without optimisation, so even debug/test
+# builds get a moderate optimisation level (see docs/decisions.md, D-019).
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+debug = 1

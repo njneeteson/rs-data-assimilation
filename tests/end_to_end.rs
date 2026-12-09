@@ -1,0 +1,151 @@
+//! End-to-end: preset -> case.toml -> mesh -> a few time steps -> resume ->
+//! post-processing, on a deliberately coarse mesh so it runs in seconds.
+//!
+//! The case is dimensioned with non-unit scales (a 0.1 m cylinder at
+//! 0.2 m/s in water), so the non-dimensionalisation of the solver is
+//! exercised: the written fields must come back in physical units.
+
+use rsda::case;
+use rsda::config::{Approach, CaseConfig, LesModel};
+use rsda::geometry::shapes::Shape;
+use rsda::io::{pvd, vtu};
+use rsda::post::{Direction, FtleOptions, PostOptions};
+use rsda::presets::{FlowPreset, PresetOptions, WallTreatment, render};
+use rsda::solver::run::{RunOptions, run_case};
+use rsda::units::{Length, Time};
+use std::path::{Path, PathBuf};
+use uom::si::dynamic_viscosity::pascal_second;
+use uom::si::length::meter;
+use uom::si::mass_density::kilogram_per_cubic_meter;
+use uom::si::time::second;
+use uom::si::velocity::meter_per_second;
+
+const DIAMETER_M: f64 = 0.1;
+const VELOCITY_M_S: f64 = 0.2;
+
+fn case_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rsda_e2e_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A preset case, made coarse and short by editing its TOML.
+fn write_case(dir: &Path, approach: Approach) {
+    let options = PresetOptions {
+        description: "end-to-end test".into(),
+        flow: FlowPreset::Freestream,
+        shape: Shape::Circle { diameter: Length::new::<meter>(DIAMETER_M) },
+        angle_of_attack: rsda::units::from_si(0.0),
+        velocity: rsda::units::Velocity::new::<meter_per_second>(VELOCITY_M_S),
+        pressure_drop: None,
+        density: rsda::units::MassDensity::new::<kilogram_per_cubic_meter>(998.0),
+        viscosity: rsda::units::DynamicViscosity::new::<pascal_second>(1e-3),
+        approach,
+        les_model: LesModel::Wale,
+        wall_treatment: WallTreatment::WallFunction,
+        turbulence_intensity: 0.02,
+        viscosity_ratio: 10.0,
+    };
+    let mut doc: toml::Table = render(&options).unwrap().parse().unwrap();
+    let table = |doc: &mut toml::Table, name: &str| doc.get_mut(name).unwrap().as_table_mut().unwrap().clone();
+    let mut domain = table(&mut doc, "domain");
+    domain.insert("upstream".into(), "0.4 m".into());
+    domain.insert("downstream".into(), "0.8 m".into());
+    domain.insert("height".into(), "0.8 m".into());
+    doc.insert("domain".into(), domain.into());
+    let mut mesh = table(&mut doc, "mesh");
+    mesh.insert("surface_size".into(), "15 mm".into());
+    mesh.insert("far_field_size".into(), "80 mm".into());
+    mesh.remove("wake");
+    let mut bl = mesh["boundary_layer"].as_table().unwrap().clone();
+    bl.insert("num_layers".into(), 3.into());
+    mesh.insert("boundary_layer".into(), bl.into());
+    doc.insert("mesh".into(), mesh.into());
+    let mut time = table(&mut doc, "time");
+    time.insert("end_time".into(), "0.1 s".into());
+    time.insert("time_step".into(), "0.025 s".into());
+    time.insert("adaptive".into(), false.into());
+    doc.insert("time".into(), time.into());
+    let mut output = table(&mut doc, "output");
+    output.insert("write_interval".into(), "0.05 s".into());
+    doc.insert("output".into(), output.into());
+    std::fs::write(case::config_path(dir), doc.to_string()).unwrap();
+}
+
+fn mesh_case(dir: &Path) {
+    let config = CaseConfig::load(&case::config_path(dir)).unwrap();
+    let scales = rsda::physics::FlowScales::from_config(&config).unwrap();
+    let (mesh, _) = rsda::mesher::generate_mesh_for_case(config.mesher_inputs().unwrap(), &scales).unwrap();
+    assert!((mesh.length_scale.get::<meter>() - DIAMETER_M).abs() < 1e-15, "mesh is in units of the diameter");
+    case::save_mesh(dir, &mesh).unwrap();
+}
+
+fn last_file(dir: &Path) -> (pvd::PvdEntry, vtu::VtuFile) {
+    let results = case::results_dir(dir);
+    let entries = pvd::read(&results.join("flow.pvd")).unwrap();
+    let last = entries.last().unwrap().clone();
+    let file = vtu::read(&results.join(&last.file)).unwrap();
+    (last, file)
+}
+
+#[test]
+fn laminar_case_runs_resumes_and_post_processes() {
+    let dir = case_dir("laminar");
+    write_case(&dir, Approach::Laminar);
+    mesh_case(&dir);
+
+    let summary = run_case(&dir, RunOptions { resume: false, quiet: true }).unwrap();
+    assert_eq!(summary.steps, 4);
+    assert!((summary.end_time.get::<second>() - 0.1).abs() < 1e-9);
+    assert_eq!(summary.files_written, 3);
+
+    let (last, file) = last_file(&dir);
+    assert!((last.time.get::<second>() - 0.1).abs() < 1e-9);
+    // Fields are in SI units: velocities of the order of the inflow (m/s),
+    // and the mesh coordinates in metres.
+    let u = file.cell_array("U").unwrap();
+    let max_u = u.values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(max_u > 0.5 * VELOCITY_M_S && max_u < 3.0 * VELOCITY_M_S, "max |u| = {max_u} m/s");
+    let x_min = file.points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    assert!((x_min + 0.4).abs() < 1e-9, "domain starts at -0.4 m, found {x_min}");
+    // Pressure scales with rho U^2 = 39.9 Pa.
+    let p = file.cell_array("p").unwrap();
+    let max_p = p.values.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    assert!(max_p > 1.0 && max_p < 400.0, "max |p| = {max_p} Pa");
+
+    // Resume to a later end time.
+    let path = case::config_path(&dir);
+    let text = std::fs::read_to_string(&path).unwrap().replace("end_time = \"0.1 s\"", "end_time = \"0.15 s\"");
+    std::fs::write(&path, text).unwrap();
+    let resumed = run_case(&dir, RunOptions { resume: true, quiet: true }).unwrap();
+    assert_eq!(resumed.steps, 2);
+    assert!((last_file(&dir).0.time.get::<second>() - 0.15).abs() < 1e-9);
+
+    // Post-processing adds FTLE fields (NaN where the window leaves the series).
+    let ftle = FtleOptions {
+        duration: Time::new::<second>(0.05),
+        directions: vec![Direction::Backward],
+        steps_per_interval: 2,
+    };
+    rsda::post::run(&dir, &PostOptions { vortex: true, ftle: Some(ftle) }).unwrap();
+    let (_, file) = last_file(&dir);
+    let f = file.cell_array("ftle_backward").unwrap();
+    assert!(f.values.iter().all(|v| v.is_finite()));
+    assert!(file.cell_array("Q").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn urans_case_runs() {
+    let dir = case_dir("urans");
+    write_case(&dir, Approach::Urans);
+    mesh_case(&dir);
+    run_case(&dir, RunOptions { resume: false, quiet: true }).unwrap();
+    let (_, file) = last_file(&dir);
+    for name in ["k", "omega", "nut"] {
+        let a = file.cell_array(name).unwrap_or_else(|| panic!("no {name}"));
+        assert!(a.values.iter().all(|v| v.is_finite() && *v >= 0.0), "{name} must be finite and non-negative");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

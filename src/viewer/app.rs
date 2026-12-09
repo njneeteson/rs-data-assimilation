@@ -1,0 +1,500 @@
+//! The viewer application: layout, playback, synchronised views and the
+//! probe read-out.
+//!
+//! ```text
+//! +-------------------------------------------------------------+
+//! | top bar: layout, sync, reload, history plot toggle            |
+//! +-----------+-------------------------------------------------+
+//! | per-view  |  view 1  |  view 2       (pan: drag, zoom: wheel, |
+//! | settings  |----------+----------      reset: double-click)    |
+//! |           |  view 3  |  view 4                                |
+//! +-----------+-------------------------------------------------+
+//! | history plot (forces.csv / residuals.csv)                     |
+//! | |< < play > >|  time slider          t = ...   probe values   |
+//! +-------------------------------------------------------------+
+//! ```
+
+use crate::egui;
+use super::camera::Camera;
+use super::dataset::{Dataset, History};
+use super::export::Exporter;
+use super::plot::{self, PlotSettings};
+use super::render::{self, ViewCache, ViewInput, field_label, format_value};
+use crate::units::Length;
+use uom::si::length::meter;
+use uom::si::time::second;
+use super::view::{self, ViewSettings};
+use crate::geometry::Vec2;
+use crate::egui::{Key, Rect, Sense, Ui};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    One,
+    SideBySide,
+    Stacked,
+    Grid,
+}
+
+impl Layout {
+    fn count(self) -> usize {
+        match self {
+            Layout::One => 1,
+            Layout::SideBySide | Layout::Stacked => 2,
+            Layout::Grid => 4,
+        }
+    }
+
+    fn rects(self, area: Rect) -> Vec<Rect> {
+        let gap = 4.0;
+        let (w, h) = (area.width(), area.height());
+        let r = |x: f32, y: f32, fw: f32, fh: f32| {
+            Rect::from_min_size(area.min + egui::vec2(x * w, y * h), egui::vec2(fw * w - gap, fh * h - gap))
+        };
+        match self {
+            Layout::One => vec![area],
+            Layout::SideBySide => vec![r(0.0, 0.0, 0.5, 1.0), r(0.5, 0.0, 0.5, 1.0)],
+            Layout::Stacked => vec![r(0.0, 0.0, 1.0, 0.5), r(0.0, 0.5, 1.0, 0.5)],
+            Layout::Grid => vec![r(0.0, 0.0, 0.5, 0.5), r(0.5, 0.0, 0.5, 0.5), r(0.0, 0.5, 0.5, 0.5), r(0.5, 0.5, 0.5, 0.5)],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistorySource {
+    Forces,
+    Residuals,
+}
+
+impl HistorySource {
+    fn file(self) -> &'static str {
+        match self {
+            HistorySource::Forces => "forces.csv",
+            HistorySource::Residuals => "residuals.csv",
+        }
+    }
+}
+
+struct Playback {
+    current: usize,
+    playing: bool,
+    looping: bool,
+    fps: f32,
+    last_step: Instant,
+}
+
+pub struct ViewerApp {
+    case_dir: PathBuf,
+    data: Dataset,
+    fields: Vec<String>,
+    layout: Layout,
+    views: Vec<ViewSettings>,
+    caches: Vec<ViewCache>,
+    /// One camera per view; with `sync_cameras` only the first is used.
+    cameras: Vec<Option<Camera>>,
+    sync_cameras: bool,
+    playback: Playback,
+    /// Probe: the world point under the mouse.
+    probe: Option<Vec2>,
+    show_history: bool,
+    history_source: HistorySource,
+    history: Option<History>,
+    plot: PlotSettings,
+    exporter: Exporter,
+    /// Fit every camera to the whole domain on the next paint.
+    fit_all: bool,
+    /// Scripted snapshot (`rsda view --screenshot`): target and frame.
+    script: Option<Script>,
+}
+
+/// Options from the command line.
+#[derive(Debug, Clone, Default)]
+pub struct ViewerOptions {
+    /// Save a PNG of this frame and exit.
+    pub screenshot: Option<PathBuf>,
+    /// Frame index to show (default: the first; the last for screenshots).
+    pub frame: Option<usize>,
+    /// Number of views: 1, 2 or 4.
+    pub views: Option<usize>,
+}
+
+struct Script {
+    path: PathBuf,
+    frame: Option<usize>,
+    /// Passes rendered with everything loaded, before the screenshot.
+    settled: usize,
+}
+
+const MAX_VIEWS: usize = 4;
+
+impl ViewerApp {
+    pub fn new(case_dir: PathBuf, data: Dataset, options: ViewerOptions) -> Self {
+        let layout = match options.views {
+            Some(2) => Layout::SideBySide,
+            Some(n) if n >= 3 => Layout::Grid,
+            _ => Layout::One,
+        };
+        let script = options.screenshot.map(|path| Script { path, frame: options.frame, settled: 0 });
+        let mut app = Self {
+            case_dir,
+            data,
+            fields: Vec::new(),
+            layout: Layout::One,
+            views: Vec::new(),
+            caches: (0..MAX_VIEWS).map(|_| ViewCache::default()).collect(),
+            cameras: vec![None; MAX_VIEWS],
+            sync_cameras: true,
+            playback: Playback { current: 0, playing: false, looping: true, fps: 10.0, last_step: Instant::now() },
+            probe: None,
+            show_history: false,
+            history_source: HistorySource::Forces,
+            history: None,
+            plot: PlotSettings { selected: Vec::new(), log_y: false },
+            exporter: Exporter::default(),
+            fit_all: false,
+            script,
+        };
+        app.layout = layout;
+        app.playback.current = options.frame.unwrap_or(0).min(app.data.len().saturating_sub(1));
+        app
+    }
+
+    /// Export every frame, or take the scripted snapshot, one screenshot
+    /// at a time.
+    fn drive_export(&mut self, ctx: &egui::Context) {
+        if self.exporter.busy() {
+            ctx.request_repaint();
+            return;
+        }
+        if let Some((dir, next)) = self.exporter.sequence.clone() {
+            if next >= self.data.len() {
+                self.exporter.sequence = None;
+            } else if self.playback.current != next {
+                // Show the frame first; capture it on the next pass.
+                self.playback.current = next;
+                ctx.request_repaint();
+            } else if self.data.frame(next).is_some() {
+                self.exporter.request(ctx, dir.join(format!("frame_{next:05}.png")), || {});
+                self.exporter.sequence = Some((dir, next + 1));
+            } else {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let all_loaded = self.data.loaded_count() == self.data.len();
+        if let Some(script) = &mut self.script {
+            if !all_loaded || self.views.is_empty() {
+                ctx.request_repaint();
+                return;
+            }
+            self.playback.current = script.frame.unwrap_or(self.data.len().saturating_sub(1)).min(self.data.len() - 1);
+            script.settled += 1;
+            if script.settled == 3 {
+                let close = ctx.clone();
+                self.exporter.request(ctx, script.path.clone(), move || close.send_viewport_cmd(egui::ViewportCommand::Close));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    /// Once the first frame is loaded, pick default views.
+    fn init_views(&mut self) {
+        // Frames load in the background; their fields can differ.
+        self.fields = self.data.field_names();
+        if !self.views.is_empty() {
+            return;
+        }
+        if self.fields.is_empty() {
+            return;
+        }
+        let pick = |name: &str, fallback: usize| -> Option<String> {
+            self.fields.iter().find(|f| *f == name).cloned().or_else(|| self.fields.get(fallback).cloned())
+        };
+        let mut defaults = vec![
+            ViewSettings::for_field(pick("|U|", 0)),
+            ViewSettings::for_field(pick("vorticity", 1)),
+            ViewSettings::for_field(pick("p", 2)),
+            ViewSettings::for_field(pick("nut", 0)),
+        ];
+        defaults[2].contour_field = pick("p", 2);
+        self.views = defaults;
+    }
+
+    fn reload(&mut self, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        match Dataset::open(&self.case_dir, move || repaint.request_repaint()) {
+            Ok(d) => {
+                self.data = d;
+                self.caches = (0..MAX_VIEWS).map(|_| ViewCache::default()).collect();
+                self.playback.current = self.playback.current.min(self.data.len().saturating_sub(1));
+                self.history = None;
+            }
+            Err(e) => eprintln!("reload failed: {e:#}"),
+        }
+    }
+
+    fn step(&mut self, delta: isize) {
+        let n = self.data.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let next = self.playback.current as isize + delta;
+        self.playback.current = if self.playback.looping { next.rem_euclid(n) } else { next.clamp(0, n - 1) } as usize;
+    }
+
+    fn advance_playback(&mut self, ctx: &egui::Context) {
+        if !self.playback.playing {
+            return;
+        }
+        let interval = Duration::from_secs_f32(1.0 / self.playback.fps.max(0.1));
+        if self.playback.last_step.elapsed() >= interval {
+            let at_end = self.playback.current + 1 >= self.data.len();
+            if at_end && !self.playback.looping {
+                self.playback.playing = false;
+            } else if self.data.frame((self.playback.current + 1) % self.data.len().max(1)).is_some() {
+                self.step(1);
+                self.playback.last_step = Instant::now();
+            }
+        }
+        ctx.request_repaint_after(interval);
+    }
+
+    fn keyboard(&mut self, ui: &Ui) {
+        let (space, left, right, home, end) = ui.input(|i| {
+            (
+                i.key_pressed(Key::Space),
+                i.key_pressed(Key::ArrowLeft),
+                i.key_pressed(Key::ArrowRight),
+                i.key_pressed(Key::Home),
+                i.key_pressed(Key::End),
+            )
+        });
+        if space {
+            self.playback.playing = !self.playback.playing;
+        }
+        if left {
+            self.step(-1);
+        }
+        if right {
+            self.step(1);
+        }
+        if home {
+            self.playback.current = 0;
+        }
+        if end {
+            self.playback.current = self.data.len().saturating_sub(1);
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.strong(format!("rsda view — {}", self.case_dir.display()));
+            ui.separator();
+            ui.label("layout");
+            ui.selectable_value(&mut self.layout, Layout::One, "1");
+            ui.selectable_value(&mut self.layout, Layout::SideBySide, "2 ↔");
+            ui.selectable_value(&mut self.layout, Layout::Stacked, "2 ↕");
+            ui.selectable_value(&mut self.layout, Layout::Grid, "4");
+            ui.checkbox(&mut self.sync_cameras, "sync pan/zoom");
+            if ui.button("body").on_hover_text("zoom to the body and near wake (double-click a view: same)").clicked() {
+                self.cameras = vec![None; MAX_VIEWS];
+            }
+            if ui.button("fit").on_hover_text("show the whole domain").clicked() {
+                self.fit_all = true;
+            }
+            ui.separator();
+            ui.checkbox(&mut self.show_history, "history plot");
+            if ui.button("reload results").clicked() {
+                self.reload(ui.ctx());
+            }
+            ui.separator();
+            let snapshots = crate::case::results_dir(&self.case_dir).join("snapshots");
+            if ui.button("save PNG").clicked() {
+                let path = snapshots.join(format!("view_{:05}.png", self.playback.current));
+                self.exporter.request(ui.ctx(), path, || {});
+            }
+            if self.exporter.sequence.is_some() {
+                if ui.button("stop export").clicked() {
+                    self.exporter.sequence = None;
+                }
+            } else if ui.button("export all frames").on_hover_text("one PNG per frame in results/snapshots/frames").clicked() {
+                self.playback.playing = false;
+                self.exporter.sequence = Some((snapshots.join("frames"), 0));
+            }
+        });
+    }
+
+    fn settings_panel(&mut self, ui: &mut Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for i in 0..self.layout.count().min(self.views.len()) {
+                egui::CollapsingHeader::new(format!("View {}", i + 1)).default_open(true).show(ui, |ui| {
+                    view::settings_ui(ui, i, &mut self.views[i], &self.fields);
+                });
+            }
+        });
+    }
+
+    fn transport_bar(&mut self, ui: &mut Ui) {
+        let n = self.data.len();
+        ui.horizontal(|ui| {
+            if ui.button("⏮").clicked() {
+                self.playback.current = 0;
+            }
+            if ui.button("◀").clicked() {
+                self.step(-1);
+            }
+            let label = if self.playback.playing { "⏸ pause" } else { "▶ play" };
+            if ui.button(label).clicked() {
+                self.playback.playing = !self.playback.playing;
+            }
+            if ui.button("▶|").clicked() {
+                self.step(1);
+            }
+            if ui.button("⏭").clicked() {
+                self.playback.current = n.saturating_sub(1);
+            }
+            ui.add(egui::DragValue::new(&mut self.playback.fps).range(0.5..=60.0).suffix(" fps"));
+            ui.checkbox(&mut self.playback.looping, "loop");
+            if n > 1 {
+                ui.spacing_mut().slider_width = (ui.available_width() - 260.0).max(100.0);
+                ui.add(egui::Slider::new(&mut self.playback.current, 0..=n - 1).show_value(false));
+            }
+            let time = self.data.entries.get(self.playback.current).map_or(0.0, |e| e.time.get::<second>());
+            ui.label(format!("t = {} s  ({}/{})", format_value(time), self.playback.current + 1, n));
+            let loaded = self.data.loaded_count();
+            if loaded < n {
+                ui.label(format!("loading {loaded}/{n}"));
+            }
+        });
+    }
+
+    fn history_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let before = self.history_source;
+            ui.selectable_value(&mut self.history_source, HistorySource::Forces, "forces");
+            ui.selectable_value(&mut self.history_source, HistorySource::Residuals, "residuals");
+            if before != self.history_source || ui.button("refresh").clicked() {
+                self.history = None;
+                self.plot.selected.clear();
+            }
+        });
+        if self.history.is_none() {
+            let path = crate::case::results_dir(&self.case_dir).join(self.history_source.file());
+            self.history = History::read(&path);
+            if let Some(h) = &self.history {
+                // Default columns: the coefficients or the residuals.
+                self.plot.selected = h
+                    .columns
+                    .iter()
+                    .map(|c| matches!(c.as_str(), "Cx" | "Cy" | "U" | "p" | "k" | "omega"))
+                    .collect();
+                self.plot.log_y = self.history_source == HistorySource::Residuals;
+            }
+        }
+        let time = self.data.entries.get(self.playback.current).map_or(0.0, |e| e.time.get::<second>());
+        match &self.history {
+            Some(h) => plot::show(ui, h, &mut self.plot, time, 160.0),
+            None => {
+                ui.label(format!("no {} in the results", self.history_source.file()));
+            }
+        }
+    }
+
+    fn probe_line(&self) -> String {
+        let Some(p) = self.probe else { return String::new() };
+        let scale = self.data.geometry.length_scale;
+        let (x, y): (Length, Length) = (scale * p.x, scale * p.y);
+        let mut s = format!("x = {} m, y = {} m", format_value(x.get::<meter>()), format_value(y.get::<meter>()));
+        let frame = self.data.frame(self.playback.current);
+        if let (Some(cell), Some(frame)) = (self.data.geometry.find_cell(p), frame) {
+            for name in &self.fields {
+                if let Some(v) = frame.fields.get(name) {
+                    s.push_str(&format!("   {} = {}", field_label(name), format_value(v[cell])));
+                }
+            }
+        }
+        s
+    }
+
+    fn views_area(&mut self, ui: &mut Ui) {
+        let Some(frame) = self.data.frame(self.playback.current) else {
+            ui.centered_and_justified(|ui| ui.label("loading results ..."));
+            return;
+        };
+        let area = ui.available_rect_before_wrap();
+        self.probe = None;
+        let fit_all = std::mem::take(&mut self.fit_all);
+        for (i, rect) in self.layout.rects(area).into_iter().enumerate().take(self.views.len()) {
+            let cam_index = if self.sync_cameras { 0 } else { i };
+            let geom = &self.data.geometry;
+            if fit_all {
+                self.cameras[cam_index] = Some(fit_view(geom.bbox_min, geom.bbox_max, rect));
+            }
+            let camera = self.cameras[cam_index].get_or_insert_with(|| {
+                let (lo, hi) = geom.focus_box();
+                fit_view(lo, hi, rect)
+            });
+            let response = ui.interact(rect, ui.scope_id().with(("view", i)), Sense::click_and_drag());
+            if response.dragged() {
+                camera.pan(response.drag_delta());
+            }
+            if let Some(pos) = response.hover_pos() {
+                let scroll = ui.input(|inp| inp.smooth_scroll_delta().y);
+                if scroll != 0.0 {
+                    camera.zoom(rect, pos, (scroll as f64 * 0.002).exp());
+                }
+                self.probe = Some(camera.to_world(rect, pos));
+            }
+            if response.double_clicked() {
+                let (lo, hi) = geom.focus_box();
+                *camera = fit_view(lo, hi, rect);
+            }
+            let camera = *camera;
+            let input = ViewInput {
+                data: &self.data,
+                frame: &frame,
+                frame_index: self.playback.current,
+                settings: &self.views[i],
+                camera: &camera,
+            };
+            render::paint(&ui.painter_at(rect), rect, &input, &mut self.caches[i]);
+        }
+    }
+}
+
+impl eframe::App for ViewerApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.init_views();
+        self.keyboard(ui);
+        self.advance_playback(&ui.ctx().clone());
+        self.drive_export(&ui.ctx().clone());
+        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::bottom("transport").show(ui, |ui| {
+            self.transport_bar(ui);
+            let probe = self.probe_line();
+            ui.label(if probe.is_empty() { "hover a view to probe values".to_string() } else { probe });
+        });
+        if self.show_history {
+            egui::Panel::bottom("history").resizable(true).show(ui, |ui| self.history_panel(ui));
+        }
+        egui::Panel::left("settings").resizable(true).default_size(260.0).show(ui, |ui| self.settings_panel(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.views_area(ui));
+    }
+}
+
+/// The part of a view the domain is fitted into: the right edge is kept
+/// free for the colour bar.
+fn plot_area(rect: Rect) -> Rect {
+    Rect::from_min_max(rect.min, egui::pos2((rect.max.x - 90.0).max(rect.min.x + 50.0), rect.max.y))
+}
+
+/// Fit the domain into [`plot_area`] of a view.
+fn fit_view(min: Vec2, max: Vec2, rect: Rect) -> Camera {
+    let area = plot_area(rect);
+    let mut camera = Camera::fit(min, max, area);
+    // Cameras map their centre to the view centre: shift so the domain is
+    // centred in the plot area instead.
+    camera.centre.x += (rect.center().x - area.center().x) as f64 / camera.scale;
+    camera
+}
