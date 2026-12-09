@@ -58,7 +58,7 @@ impl ViewSettings {
         let name = field.as_deref().unwrap_or("");
         // Signed fields get a diverging map centred on zero; peaked positive
         // ones (swirl, FTLE ridges) a high-contrast sequential map.
-        let signed = matches!(name, "vorticity" | "Q" | "lambda2") || name.ends_with("_y");
+        let signed = matches!(name, "vorticity" | "Q" | "lambda2") || name.ends_with("_x") || name.ends_with("_y");
         let peaked = name == "swirling_strength" || name.starts_with("ftle");
         Self {
             colormap: if signed {

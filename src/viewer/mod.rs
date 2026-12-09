@@ -35,7 +35,7 @@ use std::path::Path;
 /// Open the viewer window on `case_dir` (blocks until it is closed).
 pub fn run(case_dir: &Path, options: app::ViewerOptions) -> Result<()> {
     let native = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("rsda view"),
+        viewport: egui::ViewportBuilder::default().with_inner_size(options.window.unwrap_or([1400.0, 900.0])).with_title("rsda view"),
         ..Default::default()
     };
     let dir = case_dir.to_path_buf();

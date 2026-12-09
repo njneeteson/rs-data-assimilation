@@ -3,6 +3,7 @@
 ```sh
 rsda view <case> [--views 1|2|4] [--frame N] [--screenshot out.png]
           [--non-dimensional] [--rulers off|m|l]
+          [scripting options: see "Saving images"]
 ```
 
 The viewer reads `mesh/mesh.rsm`, `results/flow.pvd` and `results/flow_*.vtu`, and, for the
@@ -54,7 +55,7 @@ other tools in the same format display as well.
 
 Sensible defaults are chosen per field:
 
-* signed fields (vorticity, Q, λ₂, `*_y`) use cool-warm, a robust symmetric range;
+* signed fields (vorticity, Q, λ₂, velocity components `*_x`, `*_y`) use cool-warm, a robust symmetric range;
 * peaked fields (swirling strength, FTLE) use inferno with a robust range;
 * everything else uses viridis.
 
@@ -132,3 +133,22 @@ Cy) or `residuals.csv` (initial residuals) against time, in sync with the views:
   `ffmpeg -framerate 15 -i frame_%05d.png -pix_fmt yuv420p out.mp4`.
 * `--screenshot out.png` saves one frame without interaction and exits. It shows the last frame,
   or `--frame N`, with `--views` views. This is useful for scripts and reports.
+* `--export-frames <dir>` saves a PNG of every frame from `--frame N` (default the first) and
+  exits; assemble them with ffmpeg or `scripts/make_gif.py`.
+
+Options that set up the window for figures and animations:
+
+| Option | Effect |
+|---|---|
+| `--views-only` | Only the views: no bars, side panel or history plot |
+| `--window W,H` | Window size in points (default 1400,900) |
+| `--views 2 --stacked` | Two views one above the other, for long domains |
+| `--field NAME` | Colour field of the next view, repeated per view (`none` for no colour) |
+| `--contour NAME` | Contour field of the next view, repeated per view |
+| `--range=MIN,MAX` | Manual colour range of the next view, in the units shown |
+| `--mesh` | Draw the mesh in every view |
+| `--region=XMIN,XMAX,YMIN,YMAX` | First region shown, in metres |
+| `--non-dimensional`, `--rulers m\|l` | Values and rulers, as in the top bar |
+
+Use `=` for values that start with a minus sign. The figures in
+[validation.md](validation.md#making-the-figures) were made this way.

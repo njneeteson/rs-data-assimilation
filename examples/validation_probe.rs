@@ -2,6 +2,8 @@
 //! last snapshot (or an earlier one: `PROBE_BACK=n` goes back n files):
 //! the cavity's vertical-centreline velocity against Ghia et al. (1982), or
 //! the step's separation and reattachment points against Gartling (1990).
+//! `PROBE_CSV=file.csv` also writes the cavity's centreline profile or the
+//! step's wall-adjacent velocities, for plotting.
 //!
 //! cargo run --release --example validation_probe -- cavity <case> <lid speed m/s>
 //! cargo run --release --example validation_probe -- step <case> <step height m>
@@ -92,6 +94,15 @@ fn main() {
             }
             let (ymin, umin) = rows.iter().copied().fold((0.0, f64::INFINITY), |a, b| if b.1 < a.1 { b } else { a });
             println!("min u/U = {umin:.5} at y/L = {ymin:.4} (Ghia: -0.21090 at 0.4531); max |diff| = {worst:.5}");
+            // The whole profile, for plotting.
+            if let Ok(path) = std::env::var("PROBE_CSV") {
+                let mut text = String::from("y/L,u/U\n");
+                for (y, u) in &rows {
+                    text.push_str(&format!("{y},{u}\n"));
+                }
+                std::fs::write(&path, text).unwrap();
+                println!("wrote the profile to {path}");
+            }
         }
         "step" => {
             let s = scale;
@@ -112,6 +123,17 @@ fn main() {
                 println!("  {x:8.3}  {}", if up { "reattachment" } else { "separation" });
             }
             println!("Gartling (1990), Re_H = 800: lower reattachment 12.20 S; upper bubble 9.70 S to 20.96 S");
+            // The wall-adjacent velocities, for plotting.
+            if let Ok(path) = std::env::var("PROBE_CSV") {
+                let mut text = String::from("x/S,u_lower [m/s],u_upper [m/s]
+");
+                for ((x, lower), (_, upper)) in row(ymin).iter().zip(row(ymax).iter()) {
+                    text.push_str(&format!("{x},{lower},{upper}
+"));
+                }
+                std::fs::write(&path, text).unwrap();
+                println!("wrote the wall rows to {path}");
+            }
         }
         other => panic!("unknown mode {other}"),
     }

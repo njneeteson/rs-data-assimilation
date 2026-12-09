@@ -127,6 +127,10 @@ pub struct ViewerApp {
     fit_all: bool,
     /// Scripted snapshot (`rsda view --screenshot`): target and frame.
     script: Option<Script>,
+    /// Scripted frame export (`--export-frames`): close when done.
+    close_after_export: bool,
+    /// Command-line choices applied when the views are first set up.
+    options: ViewerOptions,
 }
 
 /// Options from the command line.
@@ -142,6 +146,25 @@ pub struct ViewerOptions {
     pub non_dimensional: bool,
     /// Start with coordinate rulers.
     pub rulers: Option<Rulers>,
+    /// Save one PNG per frame (from `frame`, default the first) into this
+    /// folder and exit.
+    pub export_frames: Option<PathBuf>,
+    /// Show only the views: no bars, panels or history plot.
+    pub views_only: bool,
+    /// Colour field per view, in order (`"none"` for no colour).
+    pub fields: Vec<String>,
+    /// Contour field per view, in order (`"none"` for no contours).
+    pub contours: Vec<String>,
+    /// Draw the mesh in every view.
+    pub mesh: bool,
+    /// Initial region shown, `[x_min, x_max, y_min, y_max]` in metres.
+    pub region: Option<[f64; 4]>,
+    /// Window size in points.
+    pub window: Option<[f32; 2]>,
+    /// Two views one above the other instead of side by side.
+    pub stacked: bool,
+    /// Manual colour range per view, in the units shown.
+    pub ranges: Vec<(f64, f64)>,
 }
 
 struct Script {
@@ -156,11 +179,12 @@ const MAX_VIEWS: usize = 4;
 impl ViewerApp {
     pub fn new(case_dir: PathBuf, data: Dataset, options: ViewerOptions) -> Self {
         let layout = match options.views {
+            Some(2) if options.stacked => Layout::Stacked,
             Some(2) => Layout::SideBySide,
             Some(n) if n >= 3 => Layout::Grid,
             _ => Layout::One,
         };
-        let script = options.screenshot.map(|path| Script { path, frame: options.frame, settled: 0 });
+        let script = options.screenshot.clone().map(|path| Script { path, frame: options.frame, settled: 0 });
         let (case_refs, refs_problem) = match References::from_case(&case_dir) {
             Ok(r) if r.is_valid() => (r, None),
             Ok(_) => (References::fallback(data.geometry.length_scale.get::<meter>()), Some("invalid reference values".into())),
@@ -191,7 +215,12 @@ impl ViewerApp {
             exporter: Exporter::default(),
             fit_all: false,
             script,
+            close_after_export: options.export_frames.is_some(),
+            options: options.clone(),
         };
+        if let Some(dir) = &options.export_frames {
+            app.exporter.sequence = Some((dir.clone(), options.frame.unwrap_or(0)));
+        }
         app.layout = layout;
         // Show the force history by default when there is one.
         if crate::case::results_dir(&app.case_dir).join(HistorySource::Forces.file()).exists() {
@@ -209,8 +238,13 @@ impl ViewerApp {
             return;
         }
         if let Some((dir, next)) = self.exporter.sequence.clone() {
-            if next >= self.data.len() {
+            if self.views.is_empty() {
+                ctx.request_repaint(); // Nothing to show yet.
+            } else if next >= self.data.len() {
                 self.exporter.sequence = None;
+                if self.close_after_export {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             } else if self.playback.current != next {
                 // Show the frame first; capture it on the next pass.
                 self.playback.current = next;
@@ -259,6 +293,25 @@ impl ViewerApp {
             ViewSettings::for_field(pick("nut", 0)),
         ];
         defaults[2].contour_field = pick("p", 2);
+        // Command-line choices, view by view.
+        let choice = |name: &String| (name != "none").then(|| name.clone());
+        for (i, name) in self.options.fields.iter().enumerate().take(MAX_VIEWS) {
+            let contour = defaults[i].contour_field.take();
+            defaults[i] = ViewSettings::for_field(choice(name));
+            defaults[i].contour_field = contour;
+        }
+        for (i, name) in self.options.contours.iter().enumerate().take(MAX_VIEWS) {
+            defaults[i].contour_field = choice(name);
+        }
+        for view in &mut defaults {
+            view.show_mesh |= self.options.mesh;
+        }
+        for (view, &range) in defaults.iter_mut().zip(&self.options.ranges) {
+            if let Some(field) = &view.color_field {
+                view.range = view::RangeMode::Manual;
+                view.manual_range = self.units.affine(field).range_to_si(range);
+            }
+        }
         self.views = defaults;
     }
 
@@ -555,8 +608,16 @@ impl ViewerApp {
             if fit_all {
                 self.cameras[cam_index] = Some(fit_view(geom.bbox_min, geom.bbox_max, rect, rulers));
             }
+            let region = self.options.region;
             let camera = self.cameras[cam_index].get_or_insert_with(|| {
-                let (lo, hi) = geom.focus_box();
+                let (lo, hi) = match region {
+                    // Metres to mesh units.
+                    Some([x0, x1, y0, y1]) => {
+                        let m = geom.length_scale.get::<meter>();
+                        (Vec2::new(x0 / m, y0 / m), Vec2::new(x1 / m, y1 / m))
+                    }
+                    None => geom.focus_box(),
+                };
                 fit_view(lo, hi, rect, rulers)
             });
             let response = ui.interact(rect, ui.scope_id().with(("view", i)), Sense::click_and_drag());
@@ -594,6 +655,10 @@ impl eframe::App for ViewerApp {
         self.keyboard(ui);
         self.advance_playback(&ui.ctx().clone());
         self.drive_export(&ui.ctx().clone());
+        if self.options.views_only {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.views_area(ui));
+            return;
+        }
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("transport").show(ui, |ui| {
             self.transport_bar(ui);

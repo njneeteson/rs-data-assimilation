@@ -23,7 +23,24 @@ The case was run twice:
 
 Both have Re = 100.
 
+The mesh: quad layers on the cylinder, then triangles that grow away from it, with a refined
+band about 12 D long in the wake. Coordinates are in diameters.
+
+![cylinder mesh, whole domain](images/cylinder_mesh.png)
+
+![cylinder mesh near the body: boundary layers and the start of the wake band](images/cylinder_mesh_near.png)
+
 ### Results
+
+One shedding period of run B (48 frames, looping). The vorticity is scaled by D/U; the colour
+range is the frame's robust range, so the strongest vorticity at the wall is saturated.
+
+![vortex street behind the cylinder, one period](images/cylinder_vorticity.gif)
+
+The force coefficients settle into a periodic state. Drag oscillates at twice the lift
+frequency, because each shed vortex, from either side, pulls the cylinder back:
+
+![drag and lift coefficients over the last three periods](images/cylinder_forces.png)
 
 | | A (unit scales) | B (water, mm) | Reference, unconfined |
 |---|---|---|---|
@@ -67,9 +84,26 @@ rsda new cavity --flow lid-driven-cavity --size "0.1 m" --velocity "1 cm/s" --de
 | Boundaries | `moving_wall` lid at U, `no_slip` on the other three walls, no fixed pressure (pinned in one cell) |
 | Mesh | 98 × 98 structured quads (9 604 cells), from L/400 at the walls to L/80 in the core, growth 1.1 |
 | Numerics | Preset defaults: BDF2, `linear_upwind`, PIMPLE 2 × 2, adaptive Δt with Co ≤ 0.8 |
-| Run | From rest to 40 L/U = 400 s (11 518 steps, 5.6 min on one core); the flow is steady |
+| Run | From rest to 40 L/U = 400 s (11 518 steps, 5.6 min on one thread, 4 min on four); the flow is steady |
+
+The mesh is graded towards all four walls. Here is the top-left corner, where the lid meets
+the wall:
+
+![cavity mesh, top-left 0.3 L × 0.3 L](images/cavity_mesh_corner.png)
 
 ### Results
+
+The first 5 L/U from rest: vorticity from the lid diffuses down and rolls up into the primary
+vortex. The two top corners stay red and blue at their extremes; they are singular.
+
+![cavity spin-up, vorticity](images/cavity_spinup.gif)
+
+The steady state at 40 L/U: speed (left) and vorticity (right). The primary vortex sits at
+about (0.62 L, 0.74 L), and the flow along the lid turns down at the right-hand wall.
+
+![steady cavity flow: speed and vorticity](images/cavity_steady.png)
+
+![u on the vertical centreline against Ghia et al.](images/cavity_centreline.png)
 
 Horizontal velocity on the vertical centreline (x = L/2), from the average of the two cell
 columns either side of it, interpolated linearly in y:
@@ -128,10 +162,24 @@ than its final length; that is why the preset now runs 800 S/U.
 A Courant number of 2 gives the same steady state as 0.8 (the coarse mesh's lower reattachment
 point: 11.147 S and 11.150 S) in half the time.
 
+The preset mesh around the step: rectilinear and graded towards all walls and towards the step
+corner.
+
+![step mesh near the step](images/step_mesh.png)
+
 ### Results
 
 Separation and reattachment points are where the wall-adjacent cell row's streamwise velocity
 changes sign, interpolated linearly between cell centres.
+
+The steady flow on the preset mesh. The streamwise velocity range is clipped to ±0.3 U, so
+reverse flow (blue) stands out. Below the jet is the primary bubble behind the step, to 11.6 S;
+above it, the thinner upper-wall bubble from 9.1 S to 20.6 S. The vorticity (bottom) shows the
+two shear layers of the jet.
+
+![steady step flow: streamwise velocity and vorticity](images/step_steady.png)
+
+![wall-adjacent velocity along both walls, with Gartling's points](images/step_walls.png)
 
 | | Coarse | Preset mesh | Gartling (1990) |
 |---|---|---|---|
@@ -158,7 +206,30 @@ cargo run --release --example validation_probe -- step <case> 0.01     # step he
 ```
 
 `PROBE_BACK=n` reads the n-th snapshot before the last, to check that a run has reached a steady
-state.
+state. `PROBE_CSV=file.csv` also writes the cavity's centreline profile or the step's
+wall-adjacent velocities.
+
+## Making the figures
+
+The images on this page come from the viewer's scripting options and two small scripts in
+`scripts/`. The scripts declare their dependencies (Pillow, matplotlib), which `uv run` installs on the fly:
+
+```sh
+# Still images: one view or two, no panels, a chosen region (metres), fixed colour ranges.
+rsda view cavity --screenshot cavity_steady.png --views 2 --views-only --window 1120,540     --field "|U|" --field vorticity --range=0,1 --range=-10,10     --non-dimensional --rulers l --region=0,0.1,0,0.1
+rsda view cavity --screenshot mesh.png --views-only --field none --mesh --region=0,0.03,0.07,0.1
+
+# Animations: a PNG per frame from --frame on, then a looping GIF.
+rsda view cylinder --export-frames frames --frame 151 --views-only --window 1100,440     --field vorticity --non-dimensional --rulers l --region=-0.06,0.6,-0.12,0.12
+uv run scripts/make_gif.py cylinder.gif 720 60 frames/frame_00{151..198}.png
+
+# Plots from validation_probe's CSV output and forces.csv.
+uv run scripts/validation_plots.py <folder with the CSVs> docs/images forces.csv
+```
+
+For the cylinder animation, the converged run was continued (`--resume`) for two periods with
+`write_interval` set to the period divided by 48, so 48 consecutive frames loop seamlessly. The
+cavity animation is a separate run of the first 5 L/U with an output every 0.1 L/U.
 
 ## Automated checks
 
