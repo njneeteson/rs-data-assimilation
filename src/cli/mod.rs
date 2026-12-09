@@ -5,10 +5,12 @@
 //! | `new`         | [`new`]       | create a case directory from a preset          |
 //! | `mesh`        | [`mesh`]      | generate the mesh with the built-in mesher     |
 //! | `import-gmsh` | [`import`]    | use a gmsh `.msh` file as the case mesh        |
+//! | `check`       | [`check`]     | check the boundary conditions are well posed   |
 //! | `run`         | [`run`]       | run the solver                                 |
 //! | `post`        | [`post`]      | add vortex criteria and FTLE to the results    |
 //! | `view`        | [`view`]      | open the interactive results viewer            |
 
+mod check;
 mod import;
 mod mesh;
 mod new;
@@ -34,6 +36,9 @@ enum Command {
     Mesh(mesh::MeshArgs),
     /// Import a 2D gmsh mesh (.msh v4 ASCII) as the mesh of a case.
     ImportGmsh(import::ImportArgs),
+    /// Check that a case is well posed: boundary conditions cover the mesh,
+    /// conserve mass, fix the pressure level and actually drive a flow.
+    Check(check::CheckArgs),
     /// Run the solver on a case.
     Run(run::RunArgs),
     /// Add derived fields (vortex criteria, FTLE) to a case's results.
@@ -47,6 +52,7 @@ pub fn main() -> Result<()> {
         Command::New(args) => new::execute(args),
         Command::Mesh(args) => mesh::execute(args),
         Command::ImportGmsh(args) => import::execute(args),
+        Command::Check(args) => check::execute(args),
         Command::Run(args) => run::execute(args),
         Command::Post(args) => post::execute(args),
         Command::View(args) => view::execute(args),

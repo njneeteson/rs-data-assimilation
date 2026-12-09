@@ -25,6 +25,7 @@ session). The other commands run headless.
 rsda new <case>     write case.toml from a preset
 (edit case.toml)    optional: any setting, any boundary condition
 rsda mesh <case>    or: rsda import-gmsh <case> file.msh
+rsda check <case>   optional: are the boundary conditions well posed? (run checks too)
 rsda run <case>
 rsda post <case>    optional: FTLE, recompute vortex criteria
 rsda view <case>
@@ -160,20 +161,62 @@ rsda new cases/channel_dp --flow channel-pressure-drop --pressure-drop "2 Pa" ..
 
 Channel presets put quad layers on the top and bottom walls as well as on the body.
 
+## Example 5: lid-driven cavity and backward-facing step
+
+These two classic internal flows have no body. Their presets write a `[block_mesh]` table instead
+of `[body]`, `[domain]` and `[mesh]`, and `rsda mesh` builds a structured quad mesh, graded towards
+the walls (see [mesher](mesher.md#block-meshes)).
+
+A square cavity of water, 10 cm wide, whose lid slides at 1 cm/s (Re = U L / ν = 100):
+
+```sh
+rsda new cases/cavity --flow lid-driven-cavity --size "0.1 m" --velocity "1 cm/s" \
+         --density "1000 kg/m^3" --reynolds 100
+rsda mesh  cases/cavity
+rsda check cases/cavity
+rsda run   cases/cavity
+```
+
+The patches are `lid`, `left`, `right` and `bottom`. The lid is a `moving_wall`, the other walls
+are `no_slip`, and no patch fixes the pressure, so it is pinned in one cell. `rsda check` reports
+this as a note, together with "the flow is driven by: sliding wall `lid`". The default Re is 100
+(laminar) or 10⁴ (with `--turbulence`). The run lasts 40 L/U, which is enough for a steady state at
+Re = 100.
+
+A backward-facing step of height S = 10 mm with expansion ratio 2. The inlet channel (one step
+height high, 5 S long) carries a parabolic profile with a mean velocity of 4 cm/s
+(Re_S = U S / ν = 400):
+
+```sh
+rsda new cases/step --flow backward-facing-step --size "10 mm" --velocity "4 cm/s" \
+         --density "1000 kg/m^3" --reynolds 400
+```
+
+The patches are `inlet`, `outlet`, `top` and `bottom` (the lower wall, step face included). Re is
+based on the step height and the inlet bulk velocity; the default is 400 (laminar) or 3.6 × 10⁴
+(turbulent, as in Driver & Seegmiller 1985). The outlet is 30 S downstream, which is past the
+recirculation zones up to about Re_S = 400; lengthen `outlet_length` for higher Re. The
+recirculation zones settle slowly, on the viscous time scale H²/ν rather than S/U, so the run
+lasts 800 S/U (200 s here). Only the steady state matters, so `max_courant = 2` gets there in
+about half the time with the same result.
+Both cases are compared with reference data in [validation](validation.md).
+
 ## Editing boundary conditions
 
 The solver knows nothing about presets. It applies the per-patch, per-field conditions in
 `[boundary_conditions]`, so any of them can be changed. For example, to make the top edge of a
-freestream case a moving wall:
+freestream case a wall sliding with the flow:
 
 ```toml
 [boundary_conditions.top]
-velocity = { type = "fixed_value", value = ["1 m/s", 0] }
+velocity = { type = "moving_wall", value = ["1 m/s", 0] }
 pressure = { type = "zero_gradient" }
 ```
 
 See [boundary conditions](boundary_conditions.md) for every type and the literature behind the
-turbulence conditions.
+turbulence conditions. After editing, `rsda check <case>` tests the set as a whole: does it cover
+the mesh, conserve mass, fix the pressure level where it must, and drive a flow at all? See
+[boundary conditions](boundary_conditions.md#checking-a-set-of-conditions-rsda-check).
 
 ## Using a gmsh mesh
 
@@ -221,9 +264,10 @@ Without `--resume`, `rsda run` deletes the old `results/*.vtu`, `.pvd` and `.csv
 
 | Symptom | Things to try |
 |---|---|
-| `the solution diverged at t = ...` | Lower `[time] max_courant` (0.5); increase `[pimple] outer_correctors` (3–5) with relaxation; check the mesh quality warnings; check that the boundary conditions are consistent (exactly one fixed-pressure boundary, or none). |
+| `the solution diverged at t = ...` | Lower `[time] max_courant` (0.5); increase `[pimple] outer_correctors` (3–5) with relaxation; check the mesh quality warnings; run `rsda check` on the case. |
 | The pressure solver uses hundreds of iterations | Normal for the first steps. If it persists, check for a missing fixed-pressure patch. The pressure level is then pinned automatically, but the flow may be over-constrained. |
 | Very slow runs | Use `cargo build --release`. Coarsen `surface_size` or `far_field_size`, or reduce `num_layers`. Raise `growth_rate` (up to 1.2). |
-| `the boundary conditions do not match the mesh` | `[boundary_conditions]` must have one table per mesh patch, no more and no fewer. The built-in mesher's patches are `inlet`, `outlet`, `top`, `bottom` and `body`. |
+| `the case is not well posed` | `rsda run` found an error that `rsda check` explains: unbalanced prescribed fluxes, an open boundary without a pressure level, or nothing driving the flow. |
+| `the boundary conditions do not match the mesh` | `[boundary_conditions]` must have one table per mesh patch, no more and no fewer. The built-in mesher's patches are `inlet`, `outlet`, `top`, `bottom` and `body`; the cavity's are `lid`, `left`, `right`, `bottom`; the step's are `inlet`, `outlet`, `top`, `bottom`. |
 | Unphysical forces in the first time units | Impulsive start: the flow needs a few L/U to develop. Average over later times. |
 | y+ too large or too small (URANS) | Set `[mesh.boundary_layer] target_y_plus` or `first_layer_height` and re-mesh. |

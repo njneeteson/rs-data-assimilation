@@ -3,8 +3,9 @@
 //! The file has two halves:
 //!
 //! * **Geometry and meshing** — `[body]`, `[domain]`, `[mesh]`. Only used by
-//!   `rsda mesh`; they are optional, because a case may instead use a mesh
-//!   imported from gmsh.
+//!   `rsda mesh`. `[block_mesh]` replaces all three for the built-in
+//!   rectangular geometries. Both are optional: a case may instead use a
+//!   mesh imported from gmsh.
 //! * **Physics and numerics** — `[fluid]`, `[boundary_conditions]`,
 //!   `[initial_conditions]`, `[reference]`, `[turbulence]`, `[time]`,
 //!   `[pimple]`, `[schemes]`, `[linear_solvers]`, `[output]`. Used by
@@ -18,6 +19,7 @@
 //!
 //! The full reference is in `docs/configuration.md`.
 
+pub mod block_mesh;
 pub mod body;
 pub mod boundary;
 pub mod domain;
@@ -28,6 +30,7 @@ pub mod numerics;
 pub mod output;
 pub mod turbulence;
 
+pub use block_mesh::{BlockGeometry, BlockKind, BlockMeshConfig, block_patches};
 pub use body::BodyConfig;
 pub use boundary::{
     BoundaryConditionsConfig, InletProfile, KBc, NutBc, OmegaBc, PatchConditions, PressureBc,
@@ -64,6 +67,10 @@ pub struct CaseConfig {
     pub domain: Option<DomainConfig>,
     #[serde(default)]
     pub mesh: Option<MeshConfig>,
+    /// Structured mesh of a built-in rectangular geometry (lid-driven
+    /// cavity, backward-facing step); an alternative to the three above.
+    #[serde(default)]
+    pub block_mesh: Option<BlockMeshConfig>,
 
     // --- physics and numerics ---
     pub fluid: FluidConfig,
@@ -110,21 +117,25 @@ impl CaseConfig {
         match (&self.body, &self.domain, &self.mesh) {
             (Some(body), Some(domain), Some(mesh)) => Ok(MesherInputs { body, domain, mesh }),
             _ => bail!(
-                "the built-in mesher needs [body], [domain] and [mesh] in case.toml \
+                "the built-in mesher needs [body], [domain] and [mesh] (or [block_mesh]) in case.toml \
                  (or import a gmsh mesh with `rsda import-gmsh`)"
             ),
         }
     }
 
     /// Length scale for Reynolds numbers and coefficients: `[reference]
-    /// length`, else the body's reference length.
+    /// length`, else the body's reference length, else the block mesh's
+    /// (cavity width or step height).
     pub fn reference_length(&self) -> Result<Length> {
         if let Some(l) = self.reference.length {
             return Ok(l);
         }
-        match &self.body {
-            Some(b) => Ok(b.shape.reference_length()),
-            None => bail!("set [reference] length (there is no [body] to take it from)"),
+        if let Some(b) = &self.body {
+            return Ok(b.shape.reference_length());
+        }
+        match &self.block_mesh {
+            Some(m) => Ok(m.geometry()?.reference_length()),
+            None => bail!("set [reference] length (there is no [body] or [block_mesh] to take it from)"),
         }
     }
 
@@ -143,6 +154,12 @@ impl CaseConfig {
             m.body.validate()?;
             m.domain.validate()?;
             m.mesh.validate()?;
+        }
+        if let Some(b) = &self.block_mesh {
+            if mesher_tables.iter().any(|&t| t) {
+                bail!("[block_mesh] replaces [body], [domain] and [mesh]; give one or the other");
+            }
+            b.validate()?;
         }
         self.fluid.validate()?;
         boundary::validate(&self.boundary_conditions, self.required_turbulence_fields())?;

@@ -15,7 +15,7 @@ other tools in the same format display as well.
 
 ```text
 +-----------------------------------------------------------------------------+
-| layout 1 | 2↔ | 2↕ | 4   sync pan/zoom  body  fit   history plot  reload    |
+| layout 1 | 2↔ | 2↕ | 4   sync pan/zoom  body  fit   history off above below |
 |                                               save PNG  export all frames   |
 +-----------+-----------------------------------------------------------------+
 | View 1    |  view 1               |  view 2                                 |
@@ -23,6 +23,9 @@ other tools in the same format display as well.
 |  contours |-----------------------+-----------------------------------------|
 | View 2 .. |  view 3               |  view 4                                 |
 +-----------+-----------------------------------------------------------------+
+| forces | residuals   Cx  Cy ... log y  full range    Cx = 1.348  Cy = 0.017 |
+|  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~o~~~~~~~~~ |
++-----------------------------------------------------------------------------+
 | |< < play > >|  fps  loop  time slider               t = ... s (n/N)        |
 | probe: x = ... m, y = ... m   |U| [m/s] = ...   p [Pa] = ...   ...          |
 +-----------------------------------------------------------------------------+
@@ -74,9 +77,19 @@ responsive.
 
 ## History plot
 
-**history plot** opens a panel with `forces.csv` (forces and the coefficients Cx, Cy) or
-`residuals.csv` (initial residuals) against time, with an optional **log y** axis. Columns can be toggled, and a
-marker shows the current frame's time.
+The history plot shows `forces.csv` (pressure and viscous forces, and the coefficients Cx and
+Cy) or `residuals.csv` (initial residuals) against time, in sync with the views:
+
+* **history plot: off / above / below** in the top bar puts it in a resizable panel above or
+  below the views. It is shown below by default when the case has a `forces.csv`.
+* Each plotted curve has a **marker at the time of the frame on screen**, and the legend above
+  the plot gives the values there (`Cx = 1.348   Cy = 0.017`). The values are interpolated
+  between the rows of the CSV, which has one row per time step.
+* **Click or drag** on the plot to jump to the saved frame nearest that time (this pauses
+  playback).
+* Check boxes pick the columns. **log y** suits residuals. The y axis ignores the extreme 1 % of
+  values at each end, so an impulsive start-up spike does not flatten the rest of the history;
+  **full range** fits all values.
 
 ## Saving images
 

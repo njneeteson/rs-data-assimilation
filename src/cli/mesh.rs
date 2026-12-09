@@ -5,7 +5,7 @@ use clap::Args;
 use rsda::case;
 use rsda::config::CaseConfig;
 use rsda::mesh::QualityReport;
-use rsda::physics::FlowScales;
+use rsda::mesher::CaseMeshSummary;
 use std::path::PathBuf;
 use std::time::Instant;
 use uom::si::length::meter;
@@ -18,22 +18,36 @@ pub struct MeshArgs {
 
 pub fn execute(args: MeshArgs) -> Result<()> {
     let config = CaseConfig::load(&case::config_path(&args.dir))?;
-    let inputs = config.mesher_inputs()?;
-    let scales = FlowScales::from_config(&config)?;
     let started = Instant::now();
-    let (mesh, summary) = rsda::mesher::generate_mesh_for_case(inputs, &scales)?;
+    let (mesh, summary) = rsda::mesher::mesh_case(&config)?;
     let fv = case::save_mesh(&args.dir, &mesh)?;
-    println!("meshed {} in {:.2} s", inputs.body.shape.describe(), started.elapsed().as_secs_f64());
-    println!("  surface points: {}, interior points: {}", summary.surface_points, summary.interior_points);
-    if let (Some(h1), Some(t)) = (summary.body_first_layer, summary.body_layer_thickness) {
-        println!(
-            "  body layers: first height {:.3e} m, total thickness {:.3e} m",
-            h1.get::<meter>(),
-            t.get::<meter>()
-        );
-    }
-    if let Some(h1) = summary.wall_first_layer {
-        println!("  wall layers: first height {:.3e} m", h1.get::<meter>());
+    let seconds = started.elapsed().as_secs_f64();
+    match summary {
+        CaseMeshSummary::Hybrid { body, summary } => {
+            println!("meshed {body} in {seconds:.2} s");
+            println!("  surface points: {}, interior points: {}", summary.surface_points, summary.interior_points);
+            if let (Some(h1), Some(t)) = (summary.body_first_layer, summary.body_layer_thickness) {
+                println!(
+                    "  body layers: first height {:.3e} m, total thickness {:.3e} m",
+                    h1.get::<meter>(),
+                    t.get::<meter>()
+                );
+            }
+            if let Some(h1) = summary.wall_first_layer {
+                println!("  wall layers: first height {:.3e} m", h1.get::<meter>());
+            }
+        }
+        CaseMeshSummary::Blocks(s) => {
+            println!("meshed {} in {seconds:.2} s", s.geometry.describe());
+            println!(
+                "  structured grid {} x {} ({} cells), cell sizes {:.3e} m to {:.3e} m",
+                s.nx,
+                s.ny,
+                s.cells,
+                s.smallest_cell.get::<meter>(),
+                s.largest_cell.get::<meter>()
+            );
+        }
     }
     let report = QualityReport::compute(&fv);
     println!("{report}");

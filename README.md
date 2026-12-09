@@ -1,19 +1,21 @@
 # rsda
 
-**rsda** is a Rust toolkit for 2D incompressible flow past bodies. It is the base
-for a data-assimilation code. One binary, `rsda`, covers the whole workflow:
+**rsda** is a Rust toolkit for 2D incompressible flow past bodies and in classic internal
+flows (lid-driven cavity, backward-facing step). It is the base for a data-assimilation code. One binary, `rsda`, covers the whole workflow:
 
 | Command | What it does |
 |---|---|
-| `rsda new` | Writes a commented, ready-to-run case directory from a preset (freestream or channel flow; circle, ellipse, square, rectangle or NACA 4-digit body). |
-| `rsda mesh` | Builds a hybrid mesh. Quad boundary-layer cells surround the body; a constrained-Delaunay triangle mesh fills the rest, with wake refinement and optional channel-wall layers. |
+| `rsda new` | Writes a commented, ready-to-run case directory from a preset: a circle, ellipse, square, rectangle or NACA 4-digit body in a freestream or a channel, a lid-driven cavity, or a backward-facing step. |
+| `rsda mesh` | Builds a hybrid mesh. Quad boundary-layer cells surround the body; a constrained-Delaunay triangle mesh fills the rest, with wake refinement and optional channel-wall layers. The cavity and the step get a structured, wall-graded quad mesh instead. |
 | `rsda import-gmsh` | Uses a gmsh 4.1 mesh instead of the built-in mesher. |
+| `rsda check` | Checks that a case is well posed: the boundary conditions cover the mesh, can conserve mass, fix the pressure level and actually drive a flow. `rsda run` runs the same checks first. |
 | `rsda run` | Runs the solver: a transient finite-volume PIMPLE solver with laminar, URANS (k-ω SST), DDES (SST-DDES) and LES (WALE or Smagorinsky) options. |
 | `rsda post` | Adds derived fields to the results: Q-criterion, λ₂, swirling strength and finite-time Lyapunov exponents (FTLE). |
 | `rsda view` | Opens an interactive viewer for the results. |
 
 The viewer has 1, 2 or 4 synchronised views, playback and scrubbing, colour fields and colormaps,
-isocontours of any field, a probe, force and residual history plots, and PNG export.
+isocontours of any field, a probe, PNG export, and force and residual history plots above or
+below the views that follow playback (a marker on each curve at the shown time; click to seek).
 
 Results are standard VTK files (`.vtu` and `.pvd`), so ParaView opens them as well.
 
@@ -26,6 +28,7 @@ cargo build --release
 # A Re = 100 cylinder in a freestream (laminar vortex shedding):
 target/release/rsda new cases/cylinder --reynolds 100
 target/release/rsda mesh cases/cylinder
+target/release/rsda check cases/cylinder   # optional: is the set-up well posed?
 target/release/rsda run  cases/cylinder
 target/release/rsda post cases/cylinder --ftle   # optional: add FTLE fields
 target/release/rsda view cases/cylinder
@@ -37,6 +40,17 @@ A turbulent airfoil:
 rsda new cases/naca --shape naca --naca 2412 --aoa "6 deg" --size "0.3 m" \
          --velocity "20 m/s" --density "1.225 kg/m^3" --viscosity "1.8e-5 Pa*s" \
          --turbulence urans --wall-treatment resolved
+```
+
+The classic internal-flow benchmarks:
+
+```sh
+# Lid-driven cavity at Re = 100 (compare with Ghia et al. 1982):
+rsda new cases/cavity --flow lid-driven-cavity --size "0.1 m" --velocity "1 cm/s" \
+         --density "1000 kg/m^3" --reynolds 100
+# Backward-facing step at Re = 400 on the step height (Gartling 1990: Re = 800 on the channel height):
+rsda new cases/step --flow backward-facing-step --size "10 mm" --velocity "4 cm/s" \
+         --density "1000 kg/m^3" --reynolds 400
 ```
 
 Every physical input accepts units, for example `"40 mm"`, `"5 deg"`, `"1 cP"` or `"2.5 mm/s"`.
@@ -82,6 +96,8 @@ flowchart LR
     gmsh[(.msh)] --> import["rsda import-gmsh"]
     mesh --> rsm[(mesh/mesh.rsm)]
     import --> rsm
+    toml --> check["rsda check"]
+    rsm --> check
     toml --> run["rsda run"]
     rsm --> run
     run --> vtu[(results/*.vtu + flow.pvd)]
@@ -102,8 +118,8 @@ under `src/`.
 flowchart TD
     args["CLI options (cli/new.rs):\nflow, shape, size, AoA, U, rho, mu or Re,\nturbulence, wall treatment"] --> opts[PresetOptions]
     opts --> scales["presets/scales.rs:\ndomain extents, Re, k and omega at the inlet,\nflow rate or pressure drop, L/U"]
-    scales --> sections["presets/sections.rs:\n[body] [domain] [mesh] [fluid] [reference]\n[turbulence] [time] [pimple] [output]"]
-    opts --> bcs["presets/patch_bcs.rs:\nper-patch, per-field BCs by role\n(inlet / outlet / far field / wall)"]
+    scales --> sections["presets/sections.rs:\n[body] [domain] [mesh], or [block_mesh] (cavity, step);\n[fluid] [reference] [turbulence] [time] [pimple] [output]"]
+    opts --> bcs["presets/patch_bcs.rs:\nper-patch, per-field BCs by role\n(inlet / outlet / far field / wall / moving wall)"]
     sections --> writer[presets/toml_writer.rs]
     bcs --> writer
     writer --> check{"CaseConfig::from_toml_str\n(the text must validate)"}
@@ -117,7 +133,10 @@ conditions it wrote (decision D-020).
 
 ```mermaid
 flowchart TD
-    cfg[(case.toml: body, domain, mesh)] --> settings["MesherSettings::from_config\n(lengths made non-dimensional by L)"]
+    cfg[(case.toml)] --> which{"mesher/mod.rs:\nmesh_case"}
+    which -- "[block_mesh]" --> blocks["blocks.rs: graded x and y lines,\nrectilinear quads inside the domain,\npatches by outward normal"]
+    blocks --> asm
+    which -- "[body] [domain] [mesh]" --> settings["MesherSettings::from_config\n(lengths made non-dimensional by L)"]
     settings --> surf["surface.rs: discretise the outline\n(curvature-refined, rotated by the AoA)"]
     surf --> bl["boundary_layer.rs: quad layers\n(corner fans), wall strips"]
     bl --> size["size_field.rs: target size\n(growth from the fronts, wake zone)"]
@@ -144,6 +163,30 @@ flowchart LR
     cfg[(case.toml)] -.-> cover["warn if the BC patches\ndo not match the mesh patches"]
     poly --> cover
 ```
+
+### `rsda check`: is the case well posed?
+
+```mermaid
+flowchart TD
+    cfg[(case.toml)] --> load["CaseConfig::load
+(every value valid on its own)"]
+    rsm[(mesh/mesh.rsm, or meshed in memory)] --> fv[FvMesh]
+    load --> chk["check.rs check_case"]
+    fv --> chk
+    chk --> cover["coverage: one BC table per mesh patch"]
+    chk --> mass["mass: prescribed fluxes balance,
+or an open patch with a pressure level"]
+    chk --> drive["forcing: inflow, sliding wall
+or pressure difference"]
+    chk --> cons["consistency: over-specified patches,
+reference velocity, turbulence BCs"]
+    cover --> report["patch table + errors / warnings / notes"]
+    mass --> report
+    drive --> report
+    cons --> report
+```
+
+`rsda run` runs the same checks after loading the mesh and stops on errors.
 
 ### `rsda run`: the solver
 
@@ -187,7 +230,9 @@ flowchart TD
     rsm[(mesh.rsm)] --> geom["mesh/lookup.rs MeshGeometry:\ntriangles, edges, point weights,\ncell locator"]
     pvd[(flow.pvd)] --> ds["viewer/dataset.rs:\nbackground frame loader + cache"]
     vtu[(flow_*.vtu)] --> ds
-    csv[(forces.csv / residuals.csv)] --> hist[history plot]
+    csv[(forces.csv / residuals.csv)] --> hist["viewer/plot.rs: history plot,\nmarkers at the shown time"]
+    hist -- "click: seek" --> ui
+    ui -- "current time" --> hist
     geom --> render["viewer/render.rs: colour mesh,\ncontours, mesh, arrows, colorbar"]
     ds --> render
     ui["viewer/app.rs: layout, playback,\nsynced cameras, probe"] --> render
@@ -219,8 +264,13 @@ A circular cylinder at Re = 100 (laminar shedding, 13k cells, 1/16 blockage) giv
 | Mean drag coefficient | 1.396 | 1.33–1.35 |
 | Lift amplitude | 0.346 | 0.33 |
 
-The small excess is consistent with the 6 % blockage. Details are in
-[docs/validation.md](docs/validation.md).
+The small excess is consistent with the 6 % blockage.
+
+The lid-driven cavity at Re = 100 (preset mesh, 98 × 98) matches the centreline velocities of
+Ghia et al. (1982) to within 0.5 % of the lid speed. The backward-facing step at Re_S = 400
+(preset mesh, 25k cells) places the lower reattachment at 11.6 S and the upper bubble at
+9.1–20.6 S, against 12.2 S and 9.7–21.0 S from Gartling (1990), converging towards them with mesh
+refinement. Details are in [docs/validation.md](docs/validation.md).
 
 ## Building and testing
 

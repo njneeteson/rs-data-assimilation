@@ -22,6 +22,7 @@ pub fn velocity(mesh: &FvMesh, patch: &FvPatch, bc: &VelocityBc, s: &Scales) -> 
         VelocityBc::FixedGradient { gradient } => VectorBc::FixedGradient(s.vector_to_nd(*gradient)),
         VelocityBc::ZeroGradient => VectorBc::FixedGradient(Vec2::ZERO),
         VelocityBc::NoSlip => VectorBc::FixedValue(uniform(patch, Vec2::ZERO)),
+        VelocityBc::MovingWall { value } => VectorBc::FixedValue(uniform(patch, s.vector_to_nd(*value))),
         VelocityBc::Slip => VectorBc::Slip,
         VelocityBc::FlowRate { flow_rate, profile } => VectorBc::FixedValue(flow_rate_velocities(
             mesh,

@@ -48,6 +48,14 @@ pub fn run_case(case_dir: &Path, options: RunOptions) -> Result<RunSummary> {
     // The solver works in units of the reference length.
     let scales = Scales::from_config(&config)?;
     let mesh = FvMesh::new(&poly.rescaled(scales.length))?;
+    // Refuse ill-posed cases before spending time on them.
+    let report = crate::check::check_case(&config, &mesh);
+    for finding in report.at_least(crate::check::Severity::Warning) {
+        eprintln!("{finding}");
+    }
+    if report.has_errors() {
+        bail!("the case is not well posed (see `rsda check`)");
+    }
     let setup = setup::build(&config, &mesh, &scales)?;
     let ctx = setup.context;
     let mut model = setup::turbulence_model(&config, &mesh, setup.turbulence_bcs, &scales);

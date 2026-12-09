@@ -9,8 +9,10 @@ validated before any command does work. Errors name the key, for example
 
 The file has two halves:
 
-* **Geometry and meshing**: `[body]`, `[domain]`, `[mesh]`. Only `rsda mesh` reads them. They
-  must be given together, or all left out (for example with an imported gmsh mesh).
+* **Geometry and meshing**: `[body]`, `[domain]`, `[mesh]` for a body in a box, or
+  `[block_mesh]` for the lid-driven cavity and the backward-facing step. Only `rsda mesh` reads
+  them. The first three must be given together; all four can be left out (for example with an
+  imported gmsh mesh).
 * **Physics and numerics**: everything else. `rsda run` reads these. The solver knows nothing
   about bodies or presets, only about mesh patches and their boundary conditions.
 
@@ -127,6 +129,31 @@ A refined region behind the body. It is a trapezoid along +x, starting at the re
 | `half_width_start` | length | 0.75 × body size | Half-width at the body |
 | `half_width_end` | length | 2 × `half_width_start` | Half-width at the end |
 
+## `[block_mesh]`
+
+A structured quad mesh for two built-in rectangular geometries. It replaces `[body]`, `[domain]`
+and `[mesh]`; a case has one or the other. See [mesher.md](mesher.md#block-meshes).
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `type` | string | required | `lid_driven_cavity` or `backward_facing_step` |
+| `width` | length | required (cavity) | Cavity width; the reference length |
+| `height` | length | `width` (cavity) | Cavity height |
+| `step_height` | length | required (step) | Step height S; the reference length |
+| `inlet_height` | length | `step_height` (step) | Height of the channel upstream of the step |
+| `inlet_length` | length | required (step) | Length of the channel upstream of the step |
+| `outlet_length` | length | required (step) | Length downstream of the step |
+| `cell_size` | length | required | Largest cell size |
+| `wall_cell_size` | length | `cell_size` | Cell size at the walls and the step corner |
+| `growth_rate` | number | `1.1` | Largest size ratio of neighbouring cells (between 1 and 2) |
+
+Keys of the other geometry are errors. The patches are:
+
+| `type` | Patches |
+|---|---|
+| `lid_driven_cavity` | `lid` (top), `left`, `right`, `bottom`; `x` in `[0, width]`, `y` in `[0, height]` |
+| `backward_facing_step` | `inlet`, `outlet`, `top`, `bottom` (lower wall, step face included); the step corner is at `(0, step_height)` and the lower wall downstream at `y = 0` |
+
 ## `[fluid]`
 
 | Key | Type | Meaning |
@@ -142,7 +169,7 @@ non-dimensionalisation (see [units.md](units.md)). They do not change the soluti
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `velocity` | velocity | required | U |
-| `length` | length | body reference length | L; required when there is no `[body]` |
+| `length` | length | body reference length, or the cavity width / step height | L; required when there is no `[body]` or `[block_mesh]` |
 
 ## `[initial_conditions]`
 

@@ -168,3 +168,42 @@ For 2D meshes of up to around 100k cells this is fast enough. A GPU path can com
 
 Simplicity first. Parallel assembly and matrix-vector products (rayon) are on the roadmap. FTLE
 particle advection is already threaded, because it is embarrassingly parallel.
+
+## D-024: A structured block mesher for the rectangular benchmarks
+
+The lid-driven cavity and the backward-facing step get their own `[block_mesh]` table and a small
+structured mesher (`mesher/blocks.rs`) rather than being forced through the body-in-a-box hybrid
+mesher. Both domains are unions of rectangles, the reference solutions in the literature were
+computed on structured, wall-graded grids, and structured quads give zero non-orthogonality, so the
+comparison measures the solver and not the mesh. The mesher is rectilinear (global x and y lines,
+cells kept by a domain predicate, patches assigned by outward normal), which keeps it to a page of
+code; new rectangular geometries need a predicate, breakpoints and a patch classifier.
+
+* **Why not gmsh:** the benchmarks should run from `rsda new` with no external tool.
+* **Why not a general multi-block mesher:** not needed yet; the rectilinear grid gives conforming
+  meshes with no hanging nodes for any union of rectangles on shared grid lines.
+
+## D-025: `moving_wall` is its own velocity condition
+
+A sliding wall is a Dirichlet velocity like `fixed_value`, but the solver must treat the patch as a
+wall (wall distance, wall functions, force monitors), which it decides from the condition type.
+A separate type keeps that decision explicit. Making every `fixed_value` with zero normal velocity
+a wall was rejected: a tangential `fixed_value` on a far-field boundary is not a wall.
+
+The lid-driven cavity keeps the classic discontinuous lid (U at the lid, 0 on the side walls), as
+in the Ghia et al. (1982) benchmark. The corners are singular, but no unknown sits on them in a
+cell-centred method and the flow away from them converges. A regularised lid profile, which has
+different reference solutions, is on the roadmap.
+
+## D-026: Well-posedness checks before running
+
+`rsda check` (and the first thing `rsda run` does after loading the mesh) tests the boundary
+conditions as a set: patch coverage, the net prescribed flux when no boundary is open, a pressure
+level when one is, and whether anything drives the flow at all. These mistakes otherwise show up
+as a diverged run, a pressure solver that never converges, or a flow that silently stays at rest,
+often many minutes in. Errors stop the run; warnings and notes are advice. The checks are
+conservative: each error is a condition under which the incompressible problem has no solution or
+only the trivial one.
+
+* **Why not in `CaseConfig::validate`:** the flux balance needs the mesh (patch lengths and
+  normals), and validation must work without one.

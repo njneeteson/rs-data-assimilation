@@ -3,6 +3,7 @@
 //! See `README.md` for the architecture overview and data-flow diagrams.
 
 pub mod case;
+pub mod check;
 pub mod config;
 pub mod geometry;
 pub mod io;

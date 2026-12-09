@@ -36,6 +36,7 @@ fn write_case(dir: &Path, approach: Approach) {
         description: "end-to-end test".into(),
         flow: FlowPreset::Freestream,
         shape: Shape::Circle { diameter: Length::new::<meter>(DIAMETER_M) },
+        size: Length::new::<meter>(DIAMETER_M),
         angle_of_attack: rsda::units::from_si(0.0),
         velocity: rsda::units::Velocity::new::<meter_per_second>(VELOCITY_M_S),
         pressure_drop: None,
@@ -147,5 +148,52 @@ fn urans_case_runs() {
         let a = file.cell_array(name).unwrap_or_else(|| panic!("no {name}"));
         assert!(a.values.iter().all(|v| v.is_finite() && *v >= 0.0), "{name} must be finite and non-negative");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lid_driven_cavity_meshes_checks_and_runs() {
+    let dir = case_dir("cavity");
+    let options = PresetOptions {
+        description: "cavity end-to-end test".into(),
+        flow: FlowPreset::LidDrivenCavity,
+        shape: Shape::Circle { diameter: Length::new::<meter>(1.0) },
+        size: Length::new::<meter>(0.1),
+        angle_of_attack: rsda::units::from_si(0.0),
+        velocity: rsda::units::Velocity::new::<meter_per_second>(0.01),
+        pressure_drop: None,
+        density: rsda::units::MassDensity::new::<kilogram_per_cubic_meter>(1000.0),
+        viscosity: rsda::units::DynamicViscosity::new::<pascal_second>(1e-2),
+        approach: Approach::Laminar,
+        les_model: LesModel::Wale,
+        wall_treatment: WallTreatment::Resolved,
+        turbulence_intensity: 0.01,
+        viscosity_ratio: 10.0,
+    };
+    let text = render(&options)
+        .unwrap()
+        .replace("cell_size = \"0.00125 m\"", "cell_size = \"10 mm\"")
+        .replace("wall_cell_size = \"2.500e-4 m\"", "wall_cell_size = \"10 mm\"")
+        .replace("end_time = \"400 s\"", "end_time = \"20 s\"")
+        .replace("adaptive = true", "adaptive = false")
+        .replace("write_interval = \"10 s\"", "write_interval = \"20 s\"");
+    std::fs::write(case::config_path(&dir), text).unwrap();
+    let config = CaseConfig::load(&case::config_path(&dir)).unwrap();
+    let (mesh, _) = rsda::mesher::mesh_case(&config).unwrap();
+    assert_eq!(mesh.n_cells(), 100, "10 x 10 cells");
+    let fv = case::save_mesh(&dir, &mesh).unwrap();
+    let report = rsda::check::check_case(&config, &fv);
+    assert!(!report.has_errors(), "{report}");
+
+    let summary = run_case(&dir, RunOptions { resume: false, quiet: true }).unwrap();
+    assert_eq!(summary.steps, 200);
+    // The lid drags the top of the cavity along +x and the return flow
+    // runs along -x lower down; nothing exceeds the lid speed by much.
+    let (_, file) = last_file(&dir);
+    let u = file.cell_array("U").unwrap();
+    let ux: Vec<f64> = u.values.chunks(u.components).map(|c| c[0]).collect();
+    let (min, max) = ux.iter().fold((0.0f64, 0.0f64), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    assert!(max > 0.002 && max < 0.012, "max u = {max} m/s");
+    assert!(min < -0.0005, "min u = {min} m/s");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -23,9 +23,10 @@
 //! formulas and references); each one is turned into a Dirichlet or Neumann
 //! value on every face, every time it is evaluated.
 //!
-//! The solver applies exactly what is written. Making the whole set
-//! physically and numerically consistent is the user's job; `rsda new`
-//! writes consistent sets for the common cases.
+//! The solver applies exactly what is written. `rsda new` writes consistent
+//! sets for the common cases; `crate::check` (`rsda check`, also run by
+//! `rsda run`) tests an edited set for coverage, mass conservation, a
+//! pressure level and forcing.
 
 use crate::units::{
     self, Acceleration, AvailableEnergy, FlowRatePerDepth, Frequency, KinematicViscosity, Length, OmegaGradient,
@@ -70,6 +71,14 @@ pub enum VelocityBc {
     ZeroGradient,
     /// Dirichlet `U = 0` (stationary wall).
     NoSlip,
+    /// Dirichlet `U = value` on a wall that slides in its own plane (the
+    /// lid of a lid-driven cavity, a belt). Unlike `fixed_value`, the patch
+    /// counts as a wall: wall distance, wall functions, force monitors.
+    /// The value should be tangential to the patch (`rsda check` warns).
+    MovingWall {
+        #[serde(deserialize_with = "units::de_pair")]
+        value: [Velocity; 2],
+    },
     /// Zero normal velocity (Dirichlet on the normal component) and zero
     /// shear (Neumann on the tangential component): symmetry planes and
     /// free-slip far-field boundaries.
@@ -209,7 +218,7 @@ impl VelocityBc {
     /// True for conditions that describe a wall (used to find wall patches
     /// for the wall-distance computation and force monitors).
     pub fn is_wall(&self) -> bool {
-        matches!(self, VelocityBc::NoSlip)
+        matches!(self, VelocityBc::NoSlip | VelocityBc::MovingWall { .. })
     }
 }
 
@@ -263,13 +272,6 @@ pub fn validate(bcs: &BoundaryConditionsConfig, required: RequiredTurbulenceFiel
         if required.nut && pc.nut.is_none() {
             bail!("{ctx}: the turbulence approach needs a `nut` condition");
         }
-    }
-    let has_pressure_level = bcs.values().any(|pc| matches!(pc.pressure, PressureBc::FixedValue { .. }));
-    if !has_pressure_level {
-        eprintln!(
-            "warning: no patch has a fixed-value pressure; the pressure level will be pinned \
-             to zero in cell 0"
-        );
     }
     Ok(())
 }

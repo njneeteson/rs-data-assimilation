@@ -3,13 +3,16 @@
 //!
 //! ```text
 //! +-------------------------------------------------------------+
-//! | top bar: layout, sync, reload, history plot toggle            |
+//! | top bar: layout, sync, reload, history plot: off/above/below   |
+//! +-------------------------------------------------------------+
+//! | history plot here when "above"                               |
 //! +-----------+-------------------------------------------------+
 //! | per-view  |  view 1  |  view 2       (pan: drag, zoom: wheel, |
 //! | settings  |----------+----------      reset: double-click)    |
 //! |           |  view 3  |  view 4                                |
 //! +-----------+-------------------------------------------------+
-//! | history plot (forces.csv / residuals.csv)                     |
+//! | history plot (forces.csv / residuals.csv) when "below": one  |
+//! | marker per curve at the shown time; click or drag to seek     |
 //! | |< < play > >|  time slider          t = ...   probe values   |
 //! +-------------------------------------------------------------+
 //! ```
@@ -61,6 +64,14 @@ impl Layout {
     }
 }
 
+/// Where the history plot goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPlacement {
+    Off,
+    Above,
+    Below,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistorySource {
     Forces,
@@ -97,7 +108,7 @@ pub struct ViewerApp {
     playback: Playback,
     /// Probe: the world point under the mouse.
     probe: Option<Vec2>,
-    show_history: bool,
+    history_placement: HistoryPlacement,
     history_source: HistorySource,
     history: Option<History>,
     plot: PlotSettings,
@@ -147,15 +158,19 @@ impl ViewerApp {
             sync_cameras: true,
             playback: Playback { current: 0, playing: false, looping: true, fps: 10.0, last_step: Instant::now() },
             probe: None,
-            show_history: false,
+            history_placement: HistoryPlacement::Off,
             history_source: HistorySource::Forces,
             history: None,
-            plot: PlotSettings { selected: Vec::new(), log_y: false },
+            plot: PlotSettings { selected: Vec::new(), log_y: false, full_range: false },
             exporter: Exporter::default(),
             fit_all: false,
             script,
         };
         app.layout = layout;
+        // Show the force history by default when there is one.
+        if crate::case::results_dir(&app.case_dir).join(HistorySource::Forces.file()).exists() {
+            app.history_placement = HistoryPlacement::Below;
+        }
         app.playback.current = options.frame.unwrap_or(0).min(app.data.len().saturating_sub(1));
         app
     }
@@ -304,7 +319,10 @@ impl ViewerApp {
                 self.fit_all = true;
             }
             ui.separator();
-            ui.checkbox(&mut self.show_history, "history plot");
+            ui.label("history plot");
+            ui.selectable_value(&mut self.history_placement, HistoryPlacement::Off, "off");
+            ui.selectable_value(&mut self.history_placement, HistoryPlacement::Above, "above");
+            ui.selectable_value(&mut self.history_placement, HistoryPlacement::Below, "below");
             if ui.button("reload results").clicked() {
                 self.reload(ui.ctx());
             }
@@ -394,11 +412,23 @@ impl ViewerApp {
         }
         let time = self.data.entries.get(self.playback.current).map_or(0.0, |e| e.time.get::<second>());
         match &self.history {
-            Some(h) => plot::show(ui, h, &mut self.plot, time, 160.0),
+            Some(h) => {
+                // Fill the (resizable) panel.
+                if let Some(t) = plot::show(ui, h, &mut self.plot, time, f32::INFINITY) {
+                    self.playback.playing = false;
+                    self.playback.current = self.nearest_frame(t);
+                }
+            }
             None => {
                 ui.label(format!("no {} in the results", self.history_source.file()));
             }
         }
+    }
+
+    /// The frame whose time is closest to `t` (seconds).
+    fn nearest_frame(&self, t: f64) -> usize {
+        let distance = |i: usize| (self.data.entries[i].time.get::<second>() - t).abs();
+        (0..self.data.len()).min_by(|&a, &b| distance(a).total_cmp(&distance(b))).unwrap_or(0)
     }
 
     fn probe_line(&self) -> String {
@@ -475,8 +505,14 @@ impl eframe::App for ViewerApp {
             let probe = self.probe_line();
             ui.label(if probe.is_empty() { "hover a view to probe values".to_string() } else { probe });
         });
-        if self.show_history {
-            egui::Panel::bottom("history").resizable(true).show(ui, |ui| self.history_panel(ui));
+        match self.history_placement {
+            HistoryPlacement::Off => {}
+            HistoryPlacement::Above => {
+                egui::Panel::top("history").resizable(true).default_size(200.0).show(ui, |ui| self.history_panel(ui));
+            }
+            HistoryPlacement::Below => {
+                egui::Panel::bottom("history").resizable(true).default_size(200.0).show(ui, |ui| self.history_panel(ui));
+            }
         }
         egui::Panel::left("settings").resizable(true).default_size(260.0).show(ui, |ui| self.settings_panel(ui));
         egui::CentralPanel::default().show(ui, |ui| self.views_area(ui));

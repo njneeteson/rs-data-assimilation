@@ -7,7 +7,7 @@ use super::toml_writer::{TomlDoc, number, quantity, with_unit};
 use crate::units::{Length, SiValue, Time};
 use uom::si::length::meter;
 use super::{FlowPreset, PresetOptions, WallTreatment};
-use crate::config::{Approach, LesModel, patch_names};
+use crate::config::{Approach, LesModel, block_patches, patch_names};
 use crate::geometry::shapes::Shape;
 use uom::si::angle::degree;
 
@@ -22,7 +22,7 @@ pub fn header(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScales) {
          e.g. \"40 mm\". See docs/configuration.md for all options and\n\
          docs/boundary_conditions.md for the boundary condition types.",
         flow_name(o.flow),
-        o.shape.describe(),
+        body_text(o),
         approach_name(o.approach),
         number(s.reynolds),
         number(s.length().get::<meter>()),
@@ -35,7 +35,13 @@ fn flow_name(f: FlowPreset) -> &'static str {
         FlowPreset::Freestream => "freestream (open air)",
         FlowPreset::ChannelFlowRate => "channel, fixed flow rate",
         FlowPreset::ChannelPressureDrop => "channel, fixed pressure drop",
+        FlowPreset::LidDrivenCavity => "lid-driven cavity",
+        FlowPreset::BackwardFacingStep => "backward-facing step, fixed flow rate",
     }
+}
+
+fn body_text(o: &PresetOptions) -> String {
+    if o.flow.is_block() { "none (structured block mesh)".into() } else { o.shape.describe() }
 }
 
 fn approach_name(a: Approach) -> &'static str {
@@ -157,13 +163,35 @@ pub fn boundary_conditions(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScale
          treatments). See docs/boundary_conditions.md.",
     );
     let side_role = if o.flow.is_channel() { PatchRole::Wall } else { PatchRole::FarField };
-    let roles = [
-        (patch_names::INLET, PatchRole::Inlet),
-        (patch_names::OUTLET, PatchRole::Outlet),
-        (patch_names::TOP, side_role),
-        (patch_names::BOTTOM, side_role),
-        (patch_names::BODY, PatchRole::Wall),
-    ];
+    let roles: Vec<(&str, PatchRole)> = match o.flow {
+        FlowPreset::LidDrivenCavity => vec![
+            (block_patches::LID, PatchRole::MovingWall),
+            (block_patches::LEFT, PatchRole::Wall),
+            (block_patches::RIGHT, PatchRole::Wall),
+            (block_patches::BOTTOM, PatchRole::Wall),
+        ],
+        FlowPreset::BackwardFacingStep => vec![
+            (block_patches::INLET, PatchRole::Inlet),
+            (block_patches::OUTLET, PatchRole::Outlet),
+            (block_patches::TOP, PatchRole::Wall),
+            (block_patches::BOTTOM, PatchRole::Wall),
+        ],
+        _ => vec![
+            (patch_names::INLET, PatchRole::Inlet),
+            (patch_names::OUTLET, PatchRole::Outlet),
+            (patch_names::TOP, side_role),
+            (patch_names::BOTTOM, side_role),
+            (patch_names::BODY, PatchRole::Wall),
+        ],
+    };
+    if o.flow == FlowPreset::LidDrivenCavity {
+        doc.comment(
+            "The lid slides at the preset velocity. Its two top corners are singular\n\
+             (the velocity jumps from the lid speed to zero): pressure and vorticity\n\
+             are unbounded there and the lid shear force grows with mesh refinement,\n\
+             but the flow away from the corners converges normally.",
+        );
+    }
     for (name, role) in roles {
         let bcs = conditions(role, o, s);
         doc.table(&format!("boundary_conditions.{name}"));
@@ -179,14 +207,24 @@ pub fn boundary_conditions(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScale
 
 pub fn initial_and_reference(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScales) {
     doc.table("initial_conditions");
-    doc.raw("velocity", format!("[{}, 0]", quantity(o.velocity, "m/s")));
+    if o.flow.is_block() {
+        doc.comment("Start from rest.");
+        doc.raw("velocity", "[0, 0]");
+    } else {
+        doc.raw("velocity", format!("[{}, 0]", quantity(o.velocity, "m/s")));
+    }
     doc.raw("pressure", "\"0 Pa\"");
     if matches!(o.approach, Approach::Urans | Approach::Des) {
         doc.raw("k", quantity(s.k, "m^2/s^2"));
         doc.raw("omega", quantity(s.omega, "1/s"));
     }
     doc.table("reference");
-    doc.comment("Scales for the Reynolds number and the force coefficients in forces.csv.\nThe reference length defaults to the body's (diameter, chord, ...).");
+    if o.flow.is_block() {
+        doc.comment("Scale for the Reynolds number. The reference length defaults to the
+cavity width or the step height.");
+    } else {
+        doc.comment("Scales for the Reynolds number and the force coefficients in forces.csv.\nThe reference length defaults to the body's (diameter, chord, ...).");
+    }
     doc.raw("velocity", quantity(o.velocity, "m/s"));
 }
 
@@ -202,7 +240,7 @@ pub fn turbulence(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScales) {
         };
         doc.raw("les_model", format!("\"{model}\""));
     }
-    if matches!(o.approach, Approach::Urans | Approach::Des) && !o.flow.is_channel() {
+    if matches!(o.approach, Approach::Urans | Approach::Des) && o.flow == FlowPreset::Freestream {
         doc.table("turbulence.ambient");
         doc.comment(
             "SST-sust (Spalart & Rumsey 2007): keeps the freestream k and omega from\n\
@@ -224,12 +262,28 @@ fn approach_key(a: Approach) -> &'static str {
 
 pub fn numerics(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScales) {
     let t: Time = s.convective_time;
+    // Simulated time and snapshot interval, in convective times: long
+    // enough for shedding to settle and for the cavity vortex to spin up.
+    // The step's recirculation zones settle on the viscous time scale
+    // H^2 / nu, much longer than L / U: about 700 S/U at Re_S = 400.
+    let (span, every) = match o.flow {
+        FlowPreset::LidDrivenCavity => (40.0, 1.0),
+        FlowPreset::BackwardFacingStep => (800.0, 20.0),
+        _ => (100.0, 0.5),
+    };
     let scale_resolving = matches!(o.approach, Approach::Des | Approach::Les);
     doc.blank();
     doc.comment("--- Numerics ---");
     doc.table("time");
     doc.comment(&format!("Convective time L / U = {} s.", number(t.si())));
-    doc.raw("end_time", quantity(100.0 * t, "s"));
+    if o.flow == FlowPreset::BackwardFacingStep {
+        doc.comment(
+            "The recirculation zones settle on the viscous time scale, slowly: about\n\
+             700 L/U at Re = 400. Only the steady state matters, so max_courant can be\n\
+             raised to 2 to get there faster (the steady result does not change).",
+        );
+    }
+    doc.raw("end_time", quantity(span * t, "s"));
     doc.raw("time_step", quantity(0.01 * t, "s"));
     doc.comment("Adapt the step to keep the largest cell Courant number at max_courant.");
     doc.raw("adaptive", true);
@@ -251,7 +305,55 @@ Raise to 1-2 for meshes with faces above ~60 degrees non-orthogonality.");
     doc.raw("momentum", "\"linear_upwind\"");
     doc.raw("turbulence", "\"van_leer\"");
     doc.table("output");
-    doc.raw("write_interval", quantity(0.5 * t, "s"));
+    doc.raw("write_interval", quantity(every * t, "s"));
     doc.raw("log_every", 20);
-    doc.raw("force_patches", "[\"body\"]");
+    if !o.flow.is_block() {
+        doc.raw("force_patches", "[\"body\"]");
+    }
+}
+
+/// `[block_mesh]` for the cavity and step presets.
+pub fn block_mesh(doc: &mut TomlDoc, o: &PresetOptions, s: &PresetScales) {
+    let l = s.length();
+    doc.blank();
+    doc.comment("--- Geometry and mesh (used by `rsda mesh`) ---");
+    doc.table("block_mesh");
+    let (cell, wall_laminar) = match o.flow {
+        FlowPreset::LidDrivenCavity => {
+            doc.comment("A square cavity, x in [0, width], y in [0, width]. Patches: lid (top),\nleft, right, bottom.");
+            doc.string("type", "lid_driven_cavity");
+            doc.raw("width", quantity(l, "m"));
+            (l / 80.0, l / 400.0)
+        }
+        _ => {
+            doc.comment(
+                "A channel of height inlet_height expanding over a step at x = 0 (expansion\n\
+                 ratio (step_height + inlet_height) / inlet_height = 2). Patches: inlet,\n\
+                 outlet, top, bottom (the lower wall, step face included). The outlet\n\
+                 should be well past the longest recirculation zone (about 12 step\n\
+                 heights at Re = 400).",
+            );
+            doc.string("type", "backward_facing_step");
+            doc.raw("step_height", quantity(l, "m"));
+            doc.raw("inlet_height", quantity(l, "m"));
+            doc.raw("inlet_length", quantity(5.0 * l, "m"));
+            doc.raw("outlet_length", quantity(30.0 * l, "m"));
+            (l / 12.0, l / 40.0)
+        }
+    };
+    doc.comment("Largest cell, cell size at the walls (and the step corner), and the\nlargest size ratio of neighbouring cells.");
+    doc.raw("cell_size", quantity(cell, "m"));
+    let wall: Length = match (o.approach, o.wall_treatment) {
+        (Approach::Laminar, _) => wall_laminar,
+        (_, WallTreatment::Resolved) => {
+            doc.comment("Resolved near-wall flow: first cell at y+ ~ 1 (flat-plate estimate).");
+            crate::physics::estimate_first_layer_height(&s.flow, 1.0)
+        }
+        (_, WallTreatment::WallFunction) => {
+            doc.comment("Wall functions: first cell centre in the log layer (y+ ~ 50, flat-plate\nestimate).");
+            crate::physics::estimate_first_layer_height(&s.flow, 50.0)
+        }
+    };
+    doc.raw("wall_cell_size", quantity(wall.min(cell), "m"));
+    doc.raw("growth_rate", 1.1);
 }

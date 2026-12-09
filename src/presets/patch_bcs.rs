@@ -37,6 +37,9 @@ pub enum PatchRole {
     Outlet,
     FarField,
     Wall,
+    /// A wall sliding in its own plane at the preset velocity (the cavity
+    /// lid, moving in +x).
+    MovingWall,
 }
 
 /// The conditions of one patch, as TOML inline tables.
@@ -75,7 +78,7 @@ fn velocity(role: PatchRole, o: &PresetOptions, s: &PresetScales) -> String {
         (PatchRole::Inlet, FlowPreset::Freestream) => {
             format!("{{ type = \"fixed_value\", value = [{}, 0] }}", quantity(o.velocity, "m/s"))
         }
-        (PatchRole::Inlet, FlowPreset::ChannelFlowRate) => {
+        (PatchRole::Inlet, FlowPreset::ChannelFlowRate | FlowPreset::BackwardFacingStep) => {
             // Laminar channels develop a parabolic profile; turbulent ones
             // are much flatter.
             let profile = if o.approach == Approach::Laminar { InletProfile::Parabolic } else { InletProfile::Uniform };
@@ -89,9 +92,13 @@ fn velocity(role: PatchRole, o: &PresetOptions, s: &PresetScales) -> String {
             )
         }
         (PatchRole::Inlet, FlowPreset::ChannelPressureDrop) => zero_gradient(),
+        (PatchRole::Inlet, FlowPreset::LidDrivenCavity) => unreachable!("the cavity has no inlet"),
         (PatchRole::Outlet, _) => "{ type = \"inlet_outlet\", inlet_value = [0, 0] }".into(),
         (PatchRole::FarField, _) => "{ type = \"slip\" }".into(),
         (PatchRole::Wall, _) => "{ type = \"no_slip\" }".into(),
+        (PatchRole::MovingWall, _) => {
+            format!("{{ type = \"moving_wall\", value = [{}, 0] }}", quantity(o.velocity, "m/s"))
+        }
     }
 }
 
@@ -110,7 +117,7 @@ fn k(role: PatchRole, o: &PresetOptions, s: &PresetScales) -> String {
         PatchRole::Inlet => format!("{{ type = \"turbulent_intensity_inlet\", intensity = {} }}", o.turbulence_intensity),
         PatchRole::Outlet => format!("{{ type = \"inlet_outlet\", inlet_value = {} }}", quantity(s.k, "m^2/s^2")),
         PatchRole::FarField => zero_gradient(),
-        PatchRole::Wall => match o.wall_treatment {
+        PatchRole::Wall | PatchRole::MovingWall => match o.wall_treatment {
             WallTreatment::Resolved => "{ type = \"fixed_value\", value = 0 }".into(),
             WallTreatment::WallFunction => zero_gradient(),
         },
@@ -122,7 +129,7 @@ fn omega(role: PatchRole, o: &PresetOptions, s: &PresetScales) -> String {
         PatchRole::Inlet => format!("{{ type = \"viscosity_ratio_inlet\", ratio = {} }}", o.viscosity_ratio),
         PatchRole::Outlet => format!("{{ type = \"inlet_outlet\", inlet_value = {} }}", quantity(s.omega, "1/s")),
         PatchRole::FarField => zero_gradient(),
-        PatchRole::Wall => match o.wall_treatment {
+        PatchRole::Wall | PatchRole::MovingWall => match o.wall_treatment {
             WallTreatment::Resolved => "{ type = \"omega_wall\" }".into(),
             WallTreatment::WallFunction => "{ type = \"omega_wall_function\" }".into(),
         },
@@ -130,6 +137,7 @@ fn omega(role: PatchRole, o: &PresetOptions, s: &PresetScales) -> String {
 }
 
 fn nut_rans(role: PatchRole, o: &PresetOptions) -> String {
+    let role = if role == PatchRole::MovingWall { PatchRole::Wall } else { role };
     match (role, o.wall_treatment) {
         (PatchRole::Wall, WallTreatment::Resolved) => "{ type = \"fixed_value\", value = 0 }".into(),
         (PatchRole::Wall, WallTreatment::WallFunction) => "{ type = \"nut_wall_function\" }".into(),
@@ -138,6 +146,7 @@ fn nut_rans(role: PatchRole, o: &PresetOptions) -> String {
 }
 
 fn nut_les(role: PatchRole, o: &PresetOptions) -> String {
+    let role = if role == PatchRole::MovingWall { PatchRole::Wall } else { role };
     match (role, o.wall_treatment) {
         (PatchRole::Wall, WallTreatment::Resolved) => "{ type = \"fixed_value\", value = 0 }".into(),
         (PatchRole::Wall, WallTreatment::WallFunction) => "{ type = \"nut_spalding_wall_function\" }".into(),

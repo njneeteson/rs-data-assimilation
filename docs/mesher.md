@@ -1,6 +1,7 @@
 # The mesher
 
-`rsda mesh` builds a 2D hybrid mesh for one body in a rectangular domain:
+`rsda mesh` builds a 2D hybrid mesh for one body in a rectangular domain (or a structured mesh
+for the lid-driven cavity and the backward-facing step; see [Block meshes](#block-meshes)):
 
 * **quad layers** around the body (and optionally along the channel walls), for the steep
   near-wall gradients;
@@ -86,6 +87,35 @@ flowchart LR
 `C_f = 0.026 Re^(−1/7)`, `u_τ = U √(C_f/2)` and `y_P = y+ ν / u_τ`. This is only an estimate:
 check the actual y+ near separation and stagnation points.
 
+## Block meshes
+
+A case with a `[block_mesh]` table (see [configuration.md](configuration.md#block_mesh)) gets a
+structured quad mesh instead, from `src/mesher/blocks.rs`. The two geometries, the lid-driven
+cavity and the backward-facing step, are unions of axis-aligned rectangles, so the mesh is
+*rectilinear*: one sorted list of x lines, one of y lines, and every grid cell whose centre lies
+inside the domain (the step's corner block is left out).
+
+```mermaid
+flowchart LR
+    cfg["[block_mesh]"] --> lines["graded x and y lines,\nsegment by segment"]
+    lines --> grid["grid cells inside the domain"]
+    grid --> patches["boundary edges to patches\nby outward normal"]
+    patches --> out["validate, renumber (RCM)"]
+```
+
+Each list is built from segments between breakpoints: the cavity walls, and for the step the
+inlet, the step face (x = 0), the outlet, the lower wall, the step corner height and the top wall.
+In each segment the cells grow geometrically from `wall_cell_size` at the clustered end(s), by
+`growth_rate` per cell, up to `cell_size`; the widths are then scaled so the segment is filled
+exactly. Segments are clustered at both ends, except the step's inlet and outlet channels, which
+are clustered only towards the step. This puts fine cells at every wall, in the shear layer that
+leaves the step corner (y = S) and around the corner itself, with no hanging nodes. Because the
+grid lines run through the whole domain, fine lines near one wall also cross the rest of the
+domain; for these geometries that costs little.
+
+With a turbulence model, the preset sets `wall_cell_size` from the same flat-plate y+ estimate as
+the boundary layers.
+
 ## Quality report
 
 After meshing (and after a gmsh import) rsda prints:
@@ -110,6 +140,6 @@ After meshing (and after a gmsh import) rsda prints:
 
 The mesh is stored in its own length scale. `rsda run` rescales it to the case reference length.
 `[boundary_conditions]` must name exactly the imported patches. A wall must use
-`velocity = { type = "no_slip" }`, so that wall distances, wall functions and forces find it.
+`velocity = { type = "no_slip" }` (or `moving_wall`), so that wall distances, wall functions and forces find it.
 Set `[reference] length`, because there is no `[body]` to take it from, and
 `[output] force_patches` if the body patch is not called `body`.

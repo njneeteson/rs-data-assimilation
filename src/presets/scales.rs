@@ -2,7 +2,7 @@
 //! inflow turbulence, channel flow rate or pressure drop. All computed
 //! with dimensioned quantities.
 
-use super::PresetOptions;
+use super::{FlowPreset, PresetOptions};
 use crate::physics::{FlowScales, inlet_turbulence};
 use crate::units::{AvailableEnergy, FlowRatePerDepth, Frequency, KinematicViscosity, Length, Pressure, Time, dimensionless};
 use anyhow::{Result, ensure};
@@ -31,7 +31,8 @@ pub struct PresetScales {
     /// Inflow (and initial) turbulence.
     pub k: AvailableEnergy,
     pub omega: Frequency,
-    /// Channel volumetric flow rate per unit depth (`U_bulk H`).
+    /// Inlet volumetric flow rate per unit depth (`U_bulk H` of the channel,
+    /// or of the step's inlet channel).
     pub flow_rate: FlowRatePerDepth,
     /// Channel inlet pressure (the outlet is at 0).
     pub pressure_drop: Pressure,
@@ -45,8 +46,11 @@ impl PresetScales {
         ensure!(crate::units::is_positive(o.density) && crate::units::is_positive(o.viscosity), "density and viscosity must be positive");
         ensure!(o.turbulence_intensity > 0.0 && o.turbulence_intensity < 1.0, "turbulence intensity must be in (0, 1)");
         ensure!(o.viscosity_ratio > 0.0, "the viscosity ratio must be positive");
-        o.shape.validate()?;
-        let length = o.shape.reference_length();
+        if !o.flow.is_block() {
+            o.shape.validate()?;
+        }
+        ensure!(crate::units::is_positive(o.reference_length()), "the size must be positive");
+        let length = o.reference_length();
         let nu: KinematicViscosity = (o.viscosity / o.density).into();
         let flow = FlowScales { velocity: o.velocity, length, kinematic_viscosity: nu };
         let extents = if o.flow.is_channel() { CHANNEL_DOMAIN } else { FREESTREAM_DOMAIN };
@@ -67,7 +71,8 @@ impl PresetScales {
             height,
             k,
             omega,
-            flow_rate: (o.velocity * height),
+            // The step preset's inlet channel is one step height high.
+            flow_rate: if o.flow == FlowPreset::BackwardFacingStep { o.velocity * length } else { o.velocity * height },
             pressure_drop,
         })
     }

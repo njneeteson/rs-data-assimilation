@@ -24,6 +24,7 @@ pressure in Pa, not the kinematic `p/ρ`.
 | `fixed_gradient` | `gradient = [gx, gy]` (1/s) | Neumann, per component |
 | `zero_gradient` | – | Fully developed outflow |
 | `no_slip` | – | `U = 0`. Marks the patch as a **wall** for wall distance, wall functions and forces. |
+| `moving_wall` | `value = [ux, uy]` | Dirichlet `U = value` on a wall sliding in its own plane (a cavity lid, a belt). Like `no_slip`, it marks the patch as a **wall**; wall functions use the velocity relative to the wall. The value should be tangential (`rsda check` warns otherwise). |
 | `slip` | – | Zero normal velocity and zero tangential shear: symmetry planes and free-slip far fields |
 | `flow_rate` | `flow_rate` (m²/s per unit depth), `profile = "parabolic"` (default) or `"uniform"` | Inflow normal to the patch. The parabolic profile is `6 s (1 − s)` along the patch, the laminar channel (Poiseuille) shape. Face values are scaled so that the discrete flux equals `flow_rate` exactly. |
 | `inlet_outlet` | `inlet_value = [ux, uy]` | Zero gradient where the flux leaves the domain; Dirichlet `inlet_value` where it would enter. This keeps outlets stable when vortices cross them (OpenFOAM `inletOutlet`). |
@@ -100,21 +101,52 @@ a patch, it gets zero gradient.
 | Far field (top and bottom, freestream) | `slip` | `zero_gradient` | `zero_gradient` | `zero_gradient` | `calculated` | `zero_gradient` |
 | Wall, resolved (y+ ≈ 1) | `no_slip` | `zero_gradient` | `fixed_value` 0 | `omega_wall` | `fixed_value` 0 | `fixed_value` 0 |
 | Wall, wall functions (30 < y+ < 300) | `no_slip` | `zero_gradient` | `zero_gradient` | `omega_wall_function` | `nut_wall_function` | `nut_spalding_wall_function` |
+| Moving wall (cavity lid) | `moving_wall` [U, 0] | `zero_gradient` | as for walls | as for walls | as for walls | as for walls |
 
 The inflow turbulence comes from `--intensity` I and `--viscosity-ratio` r:
 `k = 3/2 (I U)²` and `ω = k / (ν r)`. The same values are used for the initial conditions and,
 for freestream URANS/DES, as SST-sust ambient levels (Spalart & Rumsey 2007). Without ambient
 levels, k and ω would decay between the inlet and the body.
 
+The cavity is closed: four walls, the lid moving, and no patch fixing the pressure. The
+backward-facing step uses the channel flow-rate inlet, the usual outlet, and walls for `top` and
+`bottom`.
+
+The cavity's two top corners are singular: the velocity jumps from the lid speed to zero there,
+so pressure and vorticity are unbounded at the corners, and the integrated lid shear force grows
+slowly as the mesh is refined. In the cell-centred finite-volume method no unknown sits on the
+corner point, so the error stays local and the flow away from the corners converges (this is the
+set-up of the Ghia et al. 1982 benchmark). A *regularised* lid that goes smoothly to zero at the
+corners removes the singularity but changes the flow, and is compared with different reference
+data.
+
 For LES, ν_t is a property of the resolved flow, so it is never prescribed at inlets. WALE
 vanishes at walls by construction (Nicoud & Ducros 1999), so `fixed_value 0` is consistent there.
 
-## Consistency is your job
+## Checking a set of conditions: `rsda check`
 
-The solver applies whatever you write. Some combinations are ill-posed and will diverge or
-drift: fixed velocity on every patch, two fixed pressures with fixed velocities, a
-`k = 0` wall with `nut_wall_function`, and so on. The presets write consistent sets; start from
-one and change what you need.
+The solver applies whatever you write, and some combinations are ill-posed. `rsda check <case>`
+tests the conditions together, against the mesh (it meshes in memory if `mesh/mesh.rsm` does not
+exist yet), and `rsda run` runs the same checks before the first step and stops on errors. It
+prints one row per patch with the volume flux the velocity condition fixes (`open` when the
+flow decides it), then its findings:
+
+| Check | Severity | Why |
+|---|---|---|
+| Every mesh patch has a table and every table names a mesh patch | error | Missing conditions cannot be guessed |
+| No open patch (every velocity prescribed) and the prescribed fluxes do not balance | error | `div U = 0`: the net boundary flux must vanish, and nothing can adjust it |
+| An open patch (`zero_gradient`, `fixed_gradient` or `inlet_outlet` velocity) but no `fixed_value` pressure anywhere | error | The outflow is decided by the pressure, whose level is then undetermined |
+| Nothing drives the flow: no inflow or outflow, no tangential wall velocity, no pressure difference across open patches, no non-zero gradient condition | error | The fluid would stay at rest, or decay from its initial velocity |
+| An open patch that does not fix the pressure while another patch does | warning | Its flux is only controlled indirectly |
+| Velocity and pressure both fixed on a non-wall patch | warning | Over-specified for incompressible flow |
+| A `moving_wall` velocity with a component through the wall | warning | A sliding wall should be tangential |
+| `[reference] velocity` more than 10× from the largest boundary velocity | warning | Re, the time scale and the coefficients use the reference |
+| Inflow patch with `zero_gradient` k or ω; wall with non-wall k, ω or ν_t | warning | Inflow turbulence undefined; wall treatment inconsistent |
+| Closed domain without a pressure level; the list of what drives the flow; `zero_gradient` outlets | note | Worth knowing |
+
+A closed cavity is fine: its prescribed fluxes are all zero, so they balance, and the pressure is
+pinned in one cell. The checks cannot catch everything (for example a `k = 0` wall with
+`nut_wall_function`). The presets write consistent sets; start from one and change what you need.
 
 ## References
 

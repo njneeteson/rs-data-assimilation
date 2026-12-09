@@ -19,7 +19,11 @@
 //! the case reference length (see `crate::nondim`); the unit boundary is
 //! [`MesherSettings::from_config`], and the mesh records the scale in
 //! [`PolyMesh2d::length_scale`].
+//!
+//! [`blocks`] is a separate, much simpler mesher for the `[block_mesh]`
+//! geometries (structured quads); [`mesh_case`] picks the right one.
 
+pub mod blocks;
 pub mod boundary_layer;
 pub mod builder;
 pub mod delaunay;
@@ -197,6 +201,25 @@ fn settings_outline(settings: &MesherSettings) -> Result<Polygon> {
 /// Generate the mesh described by a case's `[body]`, `[domain]` and `[mesh]`.
 pub fn generate_mesh_for_case(inputs: MesherInputs, scales: &FlowScales) -> Result<(PolyMesh2d, MeshSummary)> {
     generate_mesh(&MesherSettings::from_config(inputs, scales))
+}
+
+/// What [`mesh_case`] produced.
+pub enum CaseMeshSummary {
+    Hybrid { body: String, summary: MeshSummary },
+    Blocks(blocks::BlockMeshSummary),
+}
+
+/// Mesh a case with whichever built-in mesher its configuration asks for:
+/// `[block_mesh]`, or `[body]` + `[domain]` + `[mesh]`.
+pub fn mesh_case(config: &crate::config::CaseConfig) -> Result<(PolyMesh2d, CaseMeshSummary)> {
+    let scales = FlowScales::from_config(config)?;
+    if let Some(block) = &config.block_mesh {
+        let (mesh, summary) = blocks::generate(block, scales.length)?;
+        return Ok((mesh, CaseMeshSummary::Blocks(summary)));
+    }
+    let inputs = config.mesher_inputs()?;
+    let (mesh, summary) = generate_mesh_for_case(inputs, &scales)?;
+    Ok((mesh, CaseMeshSummary::Hybrid { body: inputs.body.shape.describe(), summary }))
 }
 
 /// Wall strips on the requested domain edges.

@@ -4,14 +4,17 @@
 
 * Built-in hybrid mesher for circle, ellipse, square, rectangle and NACA 4-digit bodies, with
   angle of attack, boundary and wall layers, wake refinement, and a quality report.
+* Structured block meshes for the lid-driven cavity and the backward-facing step.
 * gmsh 4.1 import.
 * Transient PIMPLE solver with laminar, URANS (k-ω SST), DES (SST-DDES) and LES (WALE,
   Smagorinsky) options; wall-resolved and wall-function treatments; generic per-patch boundary
   conditions.
-* Presets for freestream and channel flows.
+* Presets for freestream and channel flows, the lid-driven cavity and the backward-facing step.
+* Well-posedness checks of the boundary conditions (`rsda check`, also run by `rsda run`).
 * Interactive viewer and post-processing (vortex criteria, FTLE).
 * Unit-safe configuration and non-dimensional kernels (D-003).
-* Validation on the Re = 100 cylinder.
+* Validation on the Re = 100 cylinder, the Re = 100 lid-driven cavity and the Re_S = 400
+  backward-facing step.
 
 ## Phase 2: before data assimilation
 
@@ -52,5 +55,8 @@
 
 * More bodies: NACA 5-digit and imported point lists for airfoils; multiple bodies.
 * `rsda view --fields`, to choose the initial fields from the command line.
-* Moving walls and rotating bodies; time-varying inflow.
+* Rotating bodies and moving meshes; time-varying inflow (sliding walls exist: `moving_wall`).
+* A regularised lid profile for the cavity (no corner singularity), with its reference data.
+* More block geometries (channel with a cavity, sudden contraction), and `rsda check` rules for
+  turbulence-model consistency such as `k = 0` with `nut_wall_function`.
 * Second-order bounded schemes for momentum (for example limited linear) for LES on coarse meshes.
